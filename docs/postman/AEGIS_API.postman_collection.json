@@ -1,0 +1,1048 @@
+{
+  "info": {
+    "name": "AEGIS API v1",
+    "description": "Requests for the AEGIS REST API (/api/v1). Start the API with `aegis-api` (or `uvicorn aegis.interfaces.api.app:app --host 127.0.0.1 --port 8000`) and load the simulated demo mission with `python scripts/load_demo_mission.py`. The API has NO authentication; use it on localhost only. Timestamps are site-local ISO 8601 without a UTC offset. Data is stored or simulated: no live drone or video is connected.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://127.0.0.1:8000"
+    },
+    {
+      "key": "mission_id",
+      "value": "AEGIS-DEMO-001"
+    },
+    {
+      "key": "frame_id",
+      "value": ""
+    },
+    {
+      "key": "new_mission_id",
+      "value": ""
+    },
+    {
+      "key": "failed_mission_id",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "item": [
+        {
+          "name": "Readiness",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/health",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "health"
+              ]
+            },
+            "description": "200 when the database answers, 503 (DATABASE unavailable) otherwise."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"database available\", function () {",
+                  "    pm.expect(pm.response.json().database.status).to.eql(\"available\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Liveness",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/health/live",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "health",
+                "live"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Missions",
+      "item": [
+        {
+          "name": "List missions",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions?page=1&page_size=20",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"paginated\", function () {",
+                  "    const b = pm.response.json();",
+                  "    pm.expect(b).to.have.keys(\"items\", \"pagination\");",
+                  "    pm.expect(b.pagination).to.have.keys(\"page\", \"page_size\", \"total_items\", \"total_pages\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get demo mission",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"is the simulated demo\", function () {",
+                  "    const m = pm.response.json();",
+                  "    pm.expect(m.mission_id).to.eql(pm.collectionVariables.get(\"mission_id\"));",
+                  "    pm.expect(m.simulated).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Lifecycle: create, start, complete",
+          "item": [
+            {
+              "name": "Create mission",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/v1/missions",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "missions"
+                  ]
+                },
+                "description": "201 when created; 200 when an identical mission already exists (safe retry); 409 CONFLICTING_RECORD when the ID exists with different details.",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"mission_id\": \"{{new_mission_id}}\",\n  \"mission_name\": \"Postman test mission\",\n  \"source_id\": \"postman-cam\",\n  \"drone_id\": \"postman-drone\",\n  \"property_id\": \"postman-site\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "// A fresh, valid mission ID for each run so creating it never conflicts.",
+                      "pm.collectionVariables.set(\"new_mission_id\", \"API-TEST-\" + Date.now());"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"status is 201\", function () { pm.response.to.have.status(201); });",
+                      "pm.test(\"created\", function () {",
+                      "    pm.expect(pm.response.json().status).to.eql(\"CREATED\");",
+                      "});"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Start mission",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/v1/missions/{{new_mission_id}}/start",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "missions",
+                    "{{new_mission_id}}",
+                    "start"
+                  ]
+                },
+                "description": "",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"started_at\": \"2026-12-09T01:00:00\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                      "pm.test(\"processing\", function () {",
+                      "    pm.expect(pm.response.json().status).to.eql(\"PROCESSING\");",
+                      "});"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Complete mission",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/v1/missions/{{new_mission_id}}/complete",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "missions",
+                    "{{new_mission_id}}",
+                    "complete"
+                  ]
+                },
+                "description": "",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"ended_at\": \"2026-12-09T01:25:00\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                      "pm.test(\"completed\", function () {",
+                      "    pm.expect(pm.response.json().status).to.eql(\"COMPLETED\");",
+                      "    pm.expect(pm.response.json().duration_seconds).to.eql(1500);",
+                      "});"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Start a completed mission (invalid transition)",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/v1/missions/{{new_mission_id}}/start",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "missions",
+                    "{{new_mission_id}}",
+                    "start"
+                  ]
+                },
+                "description": "",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"started_at\": \"2026-12-09T02:00:00\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"status is 409\", function () { pm.response.to.have.status(409); });",
+                      "pm.test(\"error envelope\", function () {",
+                      "    const e = pm.response.json().error;",
+                      "    pm.expect(e).to.have.keys(\"code\", \"message\", \"details\");",
+                      "});",
+                      "pm.test(\"error code is INVALID_STATE_TRANSITION\", function () { pm.expect(pm.response.json().error.code).to.eql(\"INVALID_STATE_TRANSITION\"); });"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Lifecycle: create, start, fail",
+          "item": [
+            {
+              "name": "Create mission",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/v1/missions",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "missions"
+                  ]
+                },
+                "description": "",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"mission_id\": \"{{failed_mission_id}}\",\n  \"mission_name\": \"Postman test mission\",\n  \"source_id\": \"postman-cam\",\n  \"drone_id\": \"postman-drone\",\n  \"property_id\": \"postman-site\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.collectionVariables.set(\"failed_mission_id\", \"API-FAIL-\" + Date.now());"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"status is 201\", function () { pm.response.to.have.status(201); });"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Start mission",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/v1/missions/{{failed_mission_id}}/start",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "missions",
+                    "{{failed_mission_id}}",
+                    "start"
+                  ]
+                },
+                "description": "",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"started_at\": \"2026-12-09T03:00:00\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Fail mission",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/v1/missions/{{failed_mission_id}}/fail",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "v1",
+                    "missions",
+                    "{{failed_mission_id}}",
+                    "fail"
+                  ]
+                },
+                "description": "",
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"ended_at\": \"2026-12-09T03:05:00\",\n  \"reason\": \"Battery fault reported by the operator\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                      "pm.test(\"failed with reason\", function () {",
+                      "    const m = pm.response.json();",
+                      "    pm.expect(m.status).to.eql(\"FAILED\");",
+                      "    pm.expect(m.failure_reason).to.include(\"Battery fault\");",
+                      "});"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Video Frames",
+      "item": [
+        {
+          "name": "List frames",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/frames?page=1&page_size=20",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "frames"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"paginated\", function () {",
+                  "    const b = pm.response.json();",
+                  "    pm.expect(b).to.have.keys(\"items\", \"pagination\");",
+                  "    pm.expect(b.pagination).to.have.keys(\"page\", \"page_size\", \"total_items\", \"total_pages\");",
+                  "});",
+                  "// Remember the first frame for the \"Get frame\" request.",
+                  "const items = pm.response.json().items;",
+                  "if (items.length > 0) { pm.collectionVariables.set(\"frame_id\", items[0].frame_id); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Frames in a time window at a location",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/frames?start_time=2026-12-08T00:46:00&end_time=2026-12-08T00:48:00&location=Zone C",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "frames"
+              ],
+              "query": [
+                {
+                  "key": "start_time",
+                  "value": "2026-12-08T00:46:00"
+                },
+                {
+                  "key": "end_time",
+                  "value": "2026-12-08T00:48:00"
+                },
+                {
+                  "key": "location",
+                  "value": "Zone C"
+                }
+              ]
+            },
+            "description": "start_time/end_time are site-local, without a UTC offset."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"paginated\", function () {",
+                  "    const b = pm.response.json();",
+                  "    pm.expect(b).to.have.keys(\"items\", \"pagination\");",
+                  "    pm.expect(b.pagination).to.have.keys(\"page\", \"page_size\", \"total_items\", \"total_pages\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search frame descriptions",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/frames/search?q=van",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "frames",
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "van"
+                }
+              ]
+            },
+            "description": "Plain-text, case-insensitive substring search over frame descriptions. Not object detection."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"paginated\", function () {",
+                  "    const b = pm.response.json();",
+                  "    pm.expect(b).to.have.keys(\"items\", \"pagination\");",
+                  "    pm.expect(b.pagination).to.have.keys(\"page\", \"page_size\", \"total_items\", \"total_pages\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get frame",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/frames/{{frame_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "frames",
+                "{{frame_id}}"
+              ]
+            },
+            "description": "Run \"List frames\" first: it stores frame_id."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"same frame\", function () {",
+                  "    pm.expect(pm.response.json().frame_id).to.eql(pm.collectionVariables.get(\"frame_id\"));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Telemetry",
+      "item": [
+        {
+          "name": "List telemetry",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/telemetry?page=1&page_size=20",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "telemetry"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"paginated\", function () {",
+                  "    const b = pm.response.json();",
+                  "    pm.expect(b).to.have.keys(\"items\", \"pagination\");",
+                  "    pm.expect(b.pagination).to.have.keys(\"page\", \"page_size\", \"total_items\", \"total_pages\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Mission timeline",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/timeline?page=1&page_size=20",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "timeline"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"timeline shape\", function () {",
+                  "    pm.expect(pm.response.json()).to.have.keys(\"mission\", \"entries\", \"pagination\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Frame correlations",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/correlations?page=1&page_size=20",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "correlations"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"paginated\", function () {",
+                  "    const b = pm.response.json();",
+                  "    pm.expect(b).to.have.keys(\"items\", \"pagination\");",
+                  "    pm.expect(b.pagination).to.have.keys(\"page\", \"page_size\", \"total_items\", \"total_pages\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Re-run correlation",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/correlate",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "correlate"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"all frames counted\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.exact + r.approximate + r.missing).to.eql(r.frames);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Errors",
+      "item": [
+        {
+          "name": "Unknown mission",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/DOES-NOT-EXIST",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "DOES-NOT-EXIST"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 404\", function () { pm.response.to.have.status(404); });",
+                  "pm.test(\"error envelope\", function () {",
+                  "    const e = pm.response.json().error;",
+                  "    pm.expect(e).to.have.keys(\"code\", \"message\", \"details\");",
+                  "});",
+                  "pm.test(\"error code is MISSION_NOT_FOUND\", function () { pm.expect(pm.response.json().error.code).to.eql(\"MISSION_NOT_FOUND\"); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reversed time range",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/frames?start_time=2026-12-08T00:50:00&end_time=2026-12-08T00:40:00",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "frames"
+              ],
+              "query": [
+                {
+                  "key": "start_time",
+                  "value": "2026-12-08T00:50:00"
+                },
+                {
+                  "key": "end_time",
+                  "value": "2026-12-08T00:40:00"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 422\", function () { pm.response.to.have.status(422); });",
+                  "pm.test(\"error envelope\", function () {",
+                  "    const e = pm.response.json().error;",
+                  "    pm.expect(e).to.have.keys(\"code\", \"message\", \"details\");",
+                  "});",
+                  "pm.test(\"error code is INVALID_TIME_RANGE\", function () { pm.expect(pm.response.json().error.code).to.eql(\"INVALID_TIME_RANGE\"); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Timezone-aware timestamp rejected",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/frames?start_time=2026-12-08T00:40:00Z",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "frames"
+              ],
+              "query": [
+                {
+                  "key": "start_time",
+                  "value": "2026-12-08T00:40:00Z"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 422\", function () { pm.response.to.have.status(422); });",
+                  "pm.test(\"error envelope\", function () {",
+                  "    const e = pm.response.json().error;",
+                  "    pm.expect(e).to.have.keys(\"code\", \"message\", \"details\");",
+                  "});",
+                  "pm.test(\"error code is VALIDATION_ERROR\", function () { pm.expect(pm.response.json().error.code).to.eql(\"VALIDATION_ERROR\"); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
