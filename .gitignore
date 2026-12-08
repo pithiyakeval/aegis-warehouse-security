@@ -1,0 +1,38 @@
+# Virtual environments
+venv/
+.venv/
+
+# Python build and cache output
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Tool caches and reports
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Local databases and logs (may contain security observations)
+*.db
+*.sqlite
+*.sqlite3
+data/*
+!data/.gitkeep
+logs/
+*.log
+
+# IDE and OS state
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
