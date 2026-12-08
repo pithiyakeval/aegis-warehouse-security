@@ -1,0 +1,95 @@
+"""Exception hierarchy shared by every AEGIS layer.
+
+Callers can catch ``AegisError`` for "anything AEGIS refused to do" and the
+subclasses for specific, user-explainable failures. Messages are safe to show
+to an operator: they never contain secrets or stack traces.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+
+class AegisError(Exception):
+    """Base class for all expected AEGIS failures."""
+
+
+class ConfigurationError(AegisError):
+    """A setting is missing or has an invalid value."""
+
+
+class InvalidObservationError(AegisError):
+    """An observation was rejected before it reached memory or the rules."""
+
+
+class InvalidFrameError(AegisError):
+    """A video frame does not fit its mission (wrong mission, out of sequence, mission not running)."""
+
+
+class InvalidStateTransitionError(AegisError):
+    """A lifecycle change that the domain does not allow (e.g. COMPLETED -> PROCESSING)."""
+
+    def __init__(self, entity: str, current: str, target: str) -> None:
+        self.entity, self.current, self.target = entity, current, target
+        super().__init__(f"{entity} cannot move from {current} to {target}.")
+
+
+class InvalidTelemetryError(AegisError):
+    """A telemetry record does not belong to the mission or drone it was submitted for."""
+
+
+class InvalidInputError(AegisError):
+    """Operator input was rejected (empty, too long, or otherwise invalid). Nothing was written."""
+
+
+class RecordNotFoundError(AegisError):
+    """A referenced record (e.g. a mission) does not exist."""
+
+
+class MissionNotFoundError(RecordNotFoundError):
+    """The mission ID does not exist."""
+
+    def __init__(self, mission_id: str) -> None:
+        self.mission_id = mission_id
+        super().__init__(f"Mission {mission_id} does not exist.")
+
+
+class DuplicateRecordError(AegisError):
+    """A record with this identity is already stored. Nothing was written."""
+
+
+class ConflictingRecordError(DuplicateRecordError):
+    """A replayed record has the same identity as a stored one but different content.
+
+    The stored record is kept unchanged; AEGIS never silently overwrites evidence.
+    """
+
+
+class ConcurrentUpdateError(AegisError):
+    """The record changed after it was read (another session updated it first)."""
+
+
+class ProtectedRecordError(AegisError):
+    """The operation is only allowed on simulated demo data, and this record is not."""
+
+
+class DataIntegrityError(AegisError):
+    """A stored record failed validation when it was read back (corrupt or tampered data)."""
+
+
+class DatabaseUnavailableError(AegisError):
+    """The database could not be reached or is locked. Nothing was changed."""
+
+
+class DatabaseSchemaError(AegisError):
+    """The database schema is newer than this version of AEGIS understands."""
+
+
+class ObservationOutOfOrderError(InvalidObservationError):
+    """Observations must arrive in time order (visit and dwell tracking rely on it)."""
+
+    def __init__(self, timestamp: datetime, last_timestamp: datetime) -> None:
+        self.timestamp = timestamp
+        self.last_timestamp = last_timestamp
+        super().__init__(
+            f"Frames must arrive in time order. Last frame was {last_timestamp:%d %b %H:%M}."
+        )
