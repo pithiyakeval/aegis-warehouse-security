@@ -6,9 +6,11 @@ merges repeated alerts into one incident with recorded evidence, and answers
 operators' questions. A Streamlit command centre sits on top.
 
 > **Status: prototype on simulated data.** Input is 11 scripted text observations
-> (06–07 Dec 2026) or text typed into the dashboard. No camera, drone, LLM, or
-> agent runtime is connected. Incidents and review notes live in memory for one
-> session. Do not use for live security or emergency dispatch.
+> (06–07 Dec 2026), stored simulated missions, or text typed into the dashboard. No camera
+> or drone is connected. The one language-model feature is the **AI analyst**, which
+> investigates a stored mission with read-only tools through a local Ollama model (default
+> `ministral-3:3b`); everything else is deterministic. Do not use for live security or
+> emergency dispatch.
 
 ## Features (implemented)
 
@@ -17,9 +19,10 @@ operators' questions. A Streamlit command centre sits on top.
 - **Seven deterministic rules**: smoke/fire, person in a restricted area at night, unknown vehicle after hours, loitering at a gate, animal in grain storage, low drone battery, repeat vehicle.
 - **Incident correlation**: repeated hits become one incident. Notifications only for NEW, ESCALATED, or UPDATED.
 - **Evidence IDs**: every hit, incident, and notification references the stored observation (`OBS-n`).
+- **AI analyst (LLM)**: ask about a stored mission; a local Ollama model (`ministral-3:3b`) calls nine read-only evidence tools (at most 4 rounds, 8 calls), and AEGIS validates every evidence ID it cites. Structured findings with severity, stored evidence, tool trace, limitations and follow-ups. See [docs/AI_AGENT_ARCHITECTURE.md](docs/AI_AGENT_ARCHITECTURE.md).
 - **Copilot Q&A**: deterministic question answering with an evidence table (not an LLM).
 - **REST API (FastAPI)**: read stored missions, frames, telemetry, timeline and correlations; create missions and drive their lifecycle. OpenAPI docs at `/docs`. Unauthenticated, localhost only.
-- **Command centre**: eleven workspaces (Overview, Command Center, Live Operations, Warehouse Map, Incident Center, Event Explorer, Video Intelligence, AI Copilot, AI Agents, Analytics, System Settings).
+- **Command centre**: twelve workspaces (Overview, Command Center, Live Operations, Warehouse Map, Incident Center, Event Explorer, Video Intelligence, AI Analyst, AI Copilot, AI Agents, Analytics, System Settings).
 
 ## Quick start (Windows PowerShell)
 
@@ -34,6 +37,34 @@ aegis-dashboard          # opens the command centre on http://localhost:8501
 aegis-api                # REST API on http://127.0.0.1:8000 (docs at /docs)
 python -m pytest -q      # run the test suite
 ```
+
+**AI analyst.** Install [Ollama](https://ollama.com/download), run `ollama pull ministral-3:3b`,
+then start the dashboard with a database file and open **Intelligence → AI analyst**:
+
+```powershell
+$env:AEGIS_DATABASE_PATH = "data\aegis.db"
+$env:AEGIS_LLM_TIMEOUT_SECONDS = "300"   # CPU-only laptops need minutes per question
+python scripts\load_demo_mission.py
+aegis-dashboard
+```
+
+Without Ollama the analyst says the model is unavailable and answers nothing.
+
+To use Groq's hosted GPT-OSS instead of a local model, set the provider and your key in the
+environment (never in a committed file):
+
+```powershell
+$env:AEGIS_LLM_PROVIDER = "groq"
+$env:GROQ_API_KEY = "<your key>"         # AEGIS_GROQ_MODEL defaults to openai/gpt-oss-20b
+$env:GEMINI_API_KEY = "<your key>"       # optional: automatic fallback to gemini-3.8-flash
+```
+
+With both keys set, a Groq rate limit, quota or outage hands the investigation to Gemini
+(Google's `google-genai` SDK, native function calling) without repeating any tool. The answer
+says so. `AEGIS_LLM_PROVIDER=gemini` selects Gemini directly; `AEGIS_LLM_FALLBACK=none` turns
+the fallback off.
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for details and the Render preparation.
 
 The dashboard loads the scripted day automatically. In the sidebar you can replay
 it, send your own observation (try "Smoke rising near the gate"), or change the
@@ -90,7 +121,11 @@ docs/              architecture, data flow, security, agents, ADRs, audit
 | [docs/API.md](docs/API.md) | REST API: endpoints, conventions, error codes, Postman |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Setup, commands, tests, lint, type checks, conventions |
 | [docs/SECURITY.md](docs/SECURITY.md) | Current security posture and rules for future work |
-| [docs/AGENTS.md](docs/AGENTS.md) | Planned LLM/agent architecture and safety boundaries |
+| [docs/FEATURE_SPEC.md](docs/FEATURE_SPEC.md) | AI analyst: scope, requirements, acceptance criteria |
+| [docs/AI_AGENT_ARCHITECTURE.md](docs/AI_AGENT_ARCHITECTURE.md) | AI analyst: components, tools, loop, limits, validation, failures |
+| [docs/DEMO_SCENARIOS.md](docs/DEMO_SCENARIOS.md) | The four demonstration scenarios and their real results |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Local run with Ollama; Render preparation |
+| [docs/AGENTS.md](docs/AGENTS.md) | Agent boundaries and the original plan |
 | [docs/architecture/decisions/](docs/architecture/decisions/) | Architecture decision records |
 | [docs/ARCHITECTURE_AUDIT.md](docs/ARCHITECTURE_AUDIT.md) | Phase 0 audit of the original prototype |
 

@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "AEGIS API v1",
-    "description": "Requests for the AEGIS REST API (/api/v1). Start the API with `aegis-api` (or `uvicorn aegis.interfaces.api.app:app --host 127.0.0.1 --port 8000`) and load the simulated demo mission with `python scripts/load_demo_mission.py`. The API has NO authentication; use it on localhost only. Timestamps are site-local ISO 8601 without a UTC offset. Data is stored or simulated: no live drone or video is connected.",
+    "description": "Requests for the AEGIS REST API (/api/v1). Start the API with `aegis-api` (or `uvicorn aegis.interfaces.api.app:app --host 127.0.0.1 --port 8000`) and load the simulated demo mission with `python scripts/load_demo_mission.py`. The API has NO authentication; use it on localhost only. Timestamps are site-local ISO 8601 without a UTC offset. Data is stored or simulated: no live drone or video is connected. Security analysis and evidence: run `POST /missions/{mission_id}/analysis` first (localhost only); the Incidents and Evidence requests then read the stored results. The analysis is the deterministic keyword reader and security rules, not a language model or computer vision.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -23,6 +23,18 @@
     },
     {
       "key": "failed_mission_id",
+      "value": ""
+    },
+    {
+      "key": "incident_id",
+      "value": ""
+    },
+    {
+      "key": "hit_id",
+      "value": ""
+    },
+    {
+      "key": "evidence_frame_id",
       "value": ""
     }
   ],
@@ -914,6 +926,525 @@
       ]
     },
     {
+      "name": "Analysis",
+      "item": [
+        {
+          "name": "Analyse mission (localhost only)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/analysis",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "analysis"
+              ]
+            },
+            "description": "Runs the deterministic security analysis of a finished, correlated mission. 201 when analysed now, 200 when the identical analysis is already stored. Exists only when the API is bound to a loopback address and accepts requests only from this machine."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201 or 200\", function () { pm.expect([201, 200]).to.include(pm.response.code); });",
+                  "pm.test(\"outcome matches the status\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.outcome).to.eql(pm.response.code === 201 ? \"CREATED\" : \"UNCHANGED\");",
+                  "    pm.expect(r.provenance.simulated_perception).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get stored analysis",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/analysis",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "analysis"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"provenance is stated\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.provenance.perception_modality).to.eql(\"TEXT_DESCRIPTION\");",
+                  "    pm.expect(r.analysis.analysis_version).to.eql(2);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Incidents",
+      "item": [
+        {
+          "name": "List incidents",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/incidents?page=1&page_size=20",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "incidents"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"incidents listed\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.items.length).to.eql(r.pagination.total_items);",
+                  "    pm.collectionVariables.set(\"incident_id\", r.items[0].incident_id);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Open incidents at HIGH or above",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/incidents?min_level=HIGH&auto_status=OPEN",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "incidents"
+              ],
+              "query": [
+                {
+                  "key": "min_level",
+                  "value": "HIGH"
+                },
+                {
+                  "key": "auto_status",
+                  "value": "OPEN"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Incident dossier",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/incidents/{{incident_id}}?max_frames=50",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "incidents",
+                "{{incident_id}}"
+              ],
+              "query": [
+                {
+                  "key": "max_frames",
+                  "value": "50"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"dossier cites its own evidence\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.allowed_ids).to.include(r.incident.incident_id);",
+                  "    pm.expect(r.fingerprint.length).to.eql(64);",
+                  "    pm.collectionVariables.set(\"hit_id\", r.hits[0].hit_id);",
+                  "    pm.collectionVariables.set(\"evidence_frame_id\", r.hits[0].frame_id);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Incident review (read-only)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/incidents/{{incident_id}}/review",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "incidents",
+                "{{incident_id}}",
+                "review"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"review of this incident\", function () {",
+                  "    pm.expect(pm.response.json().incident_id).to.eql(pm.collectionVariables.get(\"incident_id\"));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Evidence",
+      "item": [
+        {
+          "name": "Mission events",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/events?page=1&page_size=50",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "events"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "50"
+                }
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"first event is the mission start\", function () {",
+                  "    pm.expect(pm.response.json().items[0].kind).to.eql(\"MISSION_STARTED\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Rule hits and notifications in a time window",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/events?kind=RULE_HIT&kind=NOTIFICATION&start_time=2026-12-08T00:00:00&end_time=2026-12-09T00:00:00",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "events"
+              ],
+              "query": [
+                {
+                  "key": "kind",
+                  "value": "RULE_HIT"
+                },
+                {
+                  "key": "kind",
+                  "value": "NOTIFICATION"
+                },
+                {
+                  "key": "start_time",
+                  "value": "2026-12-08T00:00:00"
+                },
+                {
+                  "key": "end_time",
+                  "value": "2026-12-09T00:00:00"
+                }
+              ]
+            },
+            "description": "`start_time` is inclusive and `end_time` exclusive (site-local, no UTC offset)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Frame evidence",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/frames/{{evidence_frame_id}}/evidence",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "frames",
+                "{{evidence_frame_id}}",
+                "evidence"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"hits belong to the frame\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.frame.frame_id).to.eql(pm.collectionVariables.get(\"evidence_frame_id\"));",
+                  "    pm.expect(r.refs).to.include(pm.collectionVariables.get(\"hit_id\"));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Resolve an evidence ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/evidence/{{hit_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "evidence",
+                "{{hit_id}}"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"resolved to the rule hit\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.kind).to.eql(\"RULE_HIT\");",
+                  "    pm.expect(r.evidence_id).to.eql(pm.collectionVariables.get(\"hit_id\"));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "AI Analyst",
+      "item": [
+        {
+          "name": "Language model status (localhost only)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/analyst/status",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "analyst",
+                "status"
+              ]
+            },
+            "description": "Probes the configured Ollama-compatible endpoint now: reachable, model installed, tool calling declared. `ready` is true only when all three hold. Exists only on a loopback-bound API and answers only this machine."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"nothing is assumed\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.ready).to.eql(r.configured && r.reachable && r.model_available && r.supports_tools !== false);",
+                  "    pm.expect(r.tools.length).to.eql(9);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ask the AI analyst (localhost only)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"question\": \"Investigate Gate A. What happened there, when, and how serious was it?\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/analyst/questions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "analyst",
+                "questions"
+              ]
+            },
+            "description": "The language model investigates the mission with read-only evidence tools (at most 4 rounds, 8 tool calls) and answers in a fixed structure. Every cited evidence ID is checked; unverifiable ones are listed in removed_citations. Run the Analysis folder first so incidents exist. 503 LLM_UNAVAILABLE when the model is not running. Can take minutes on a CPU-only machine: raise Postman's request timeout. For a follow-up, send the returned conversation back with the next question."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"answer is structured and traceable\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.response.tool_trace.length > 0).to.eql(true);",
+                  "    pm.expect(r.response.mission_id).to.eql(pm.collectionVariables.get(\"mission_id\"));",
+                  "    pm.expect(r.conversation.turns.length > 0).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "Errors",
       "item": [
         {
@@ -1037,6 +1568,78 @@
                   "    pm.expect(e).to.have.keys(\"code\", \"message\", \"details\");",
                   "});",
                   "pm.test(\"error code is VALIDATION_ERROR\", function () { pm.expect(pm.response.json().error.code).to.eql(\"VALIDATION_ERROR\"); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Session-scoped evidence ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/evidence/OBS-1",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "evidence",
+                "OBS-1"
+              ]
+            },
+            "description": "OBS-n and INC-n exist only in one dashboard session and are never persisted evidence."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 404\", function () { pm.response.to.have.status(404); });",
+                  "pm.test(\"error envelope\", function () {",
+                  "    const e = pm.response.json().error;",
+                  "    pm.expect(e).to.have.keys(\"code\", \"message\", \"details\");",
+                  "});",
+                  "pm.test(\"error code is SESSION_SCOPED_EVIDENCE\", function () { pm.expect(pm.response.json().error.code).to.eql(\"SESSION_SCOPED_EVIDENCE\"); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown incident",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/incidents/{{mission_id}}-I999",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "incidents",
+                "{{mission_id}}-I999"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 404\", function () { pm.response.to.have.status(404); });",
+                  "pm.test(\"error envelope\", function () {",
+                  "    const e = pm.response.json().error;",
+                  "    pm.expect(e).to.have.keys(\"code\", \"message\", \"details\");",
+                  "});",
+                  "pm.test(\"error code is EVIDENCE_NOT_FOUND\", function () { pm.expect(pm.response.json().error.code).to.eql(\"EVIDENCE_NOT_FOUND\"); });"
                 ]
               }
             }

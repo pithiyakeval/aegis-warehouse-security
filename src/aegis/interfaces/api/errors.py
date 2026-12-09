@@ -18,19 +18,25 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aegis.core.exceptions import (
     AegisError,
+    AmbiguousEvidenceIdError,
     ConcurrentUpdateError,
     ConflictingRecordError,
     DatabaseSchemaError,
     DatabaseUnavailableError,
     DataIntegrityError,
     DuplicateRecordError,
+    EvidenceNotFoundError,
     InvalidFrameError,
     InvalidInputError,
     InvalidStateTransitionError,
     InvalidTelemetryError,
+    LLMResponseError,
+    LLMUnavailableError,
     MissionNotFoundError,
+    MissionNotReadyError,
     ProtectedRecordError,
     RecordNotFoundError,
+    SessionScopedEvidenceError,
 )
 
 log = logging.getLogger(__name__)
@@ -49,7 +55,11 @@ class ApiError(Exception):
 # Most specific first: the first matching class wins.
 AEGIS_ERRORS: tuple[tuple[type[AegisError], int, str], ...] = (
     (MissionNotFoundError, 404, "MISSION_NOT_FOUND"),
+    (EvidenceNotFoundError, 404, "EVIDENCE_NOT_FOUND"),
     (RecordNotFoundError, 404, "RECORD_NOT_FOUND"),
+    (SessionScopedEvidenceError, 404, "SESSION_SCOPED_EVIDENCE"),
+    (AmbiguousEvidenceIdError, 409, "AMBIGUOUS_EVIDENCE_ID"),
+    (MissionNotReadyError, 409, "MISSION_NOT_READY"),
     (InvalidStateTransitionError, 409, "INVALID_STATE_TRANSITION"),
     (InvalidFrameError, 409, "INVALID_FRAME"),
     (ConflictingRecordError, 409, "CONFLICTING_RECORD"),
@@ -58,6 +68,8 @@ AEGIS_ERRORS: tuple[tuple[type[AegisError], int, str], ...] = (
     (ProtectedRecordError, 409, "PROTECTED_RECORD"),
     (InvalidTelemetryError, 422, "INVALID_TELEMETRY"),
     (InvalidInputError, 422, "INVALID_INPUT"),
+    (LLMUnavailableError, 503, "LLM_UNAVAILABLE"),
+    (LLMResponseError, 502, "LLM_BAD_RESPONSE"),
     (DatabaseUnavailableError, 503, "DATABASE_UNAVAILABLE"),
     (DatabaseSchemaError, 503, "DATABASE_UNAVAILABLE"),
     (DataIntegrityError, 500, "DATA_INTEGRITY_ERROR"),
@@ -105,9 +117,13 @@ async def _aegis_error(request: Request, exc: Exception) -> JSONResponse:
     if status >= 500:
         log.error("request failed", extra={"code": code, "request_id": _request_id(request),
                                            "error_type": type(exc).__name__})
-        message = (str(exc) if code == "DATA_INTEGRITY_ERROR"
+        # LLM messages are operator-safe (endpoint, model, timeout; never the API key or the prompt).
+        message = (str(exc) if code in {"DATA_INTEGRITY_ERROR", "LLM_UNAVAILABLE", "LLM_BAD_RESPONSE"}
                    else "The database is unavailable or busy. Try again shortly.")
         return _respond(request, status, code, message)
+    if isinstance(exc, AmbiguousEvidenceIdError):          # list every reading; the client chooses
+        candidates = [{"kind": kind, "mission_id": mission} for kind, mission in exc.candidates]
+        return _respond(request, status, code, str(exc), {"candidates": candidates})
     return _respond(request, status, code, str(exc))
 
 

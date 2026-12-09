@@ -9,6 +9,16 @@ The schema version is stored in ``PRAGMA user_version``:
      ``frame_telemetry`` (correlation results)
   3  incident review: ``incident_reviews``, ``incident_notes``, ``incident_audit``
      (human status, notes and the append-only audit trail)
+  4  mission security analysis: ``mission_analyses``, ``analysed_frames``,
+     ``frame_detections``, ``rule_hits``, ``mission_incidents``, ``incident_evidence``,
+     plus unique (id, mission) indexes on ``video_frames`` and ``telemetry``
+  5  evidence provenance: ``incident_notifications`` (what was notified, written from
+     which hit), ``rule_hit_basis`` (the detection, telemetry or history each hit was
+     decided on), ``mission_analyses.perception_modality`` (what perception looked at)
+
+Before an existing, non-empty database FILE is upgraded, a verified copy is written
+next to it (see ``backup.py``); if that copy cannot be made and verified, the upgrade
+is refused and the file is left exactly as it was.
 
 Rules:
 - Each version is applied in ONE transaction together with the version bump, so
@@ -29,6 +39,7 @@ import sqlite3
 from collections.abc import Callable
 
 from aegis.core.exceptions import DatabaseSchemaError
+from aegis.infrastructure.database.sqlite.backup import backup_before_upgrade
 
 log = logging.getLogger(__name__)
 
@@ -218,6 +229,204 @@ def _v3_incident_review(db: sqlite3.Connection) -> None:
         db.execute(statement)
 
 
+# ---------------------------------------------------------------- version 4
+# Mission security analysis: the persisted evidence chain
+#   video_frames -> analysed_frames (+ frame_detections) -> rule_hits
+#                -> incident_evidence -> mission_incidents
+# IDs are derived from data and CHECK-constrained like v2. Composite foreign keys
+# keep every record inside one mission. Every foreign key cascades from the mission,
+# so removing a SIMULATED mission (the only kind that can be removed) still works.
+_LEVELS = "('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')"
+V4_UNIQUE_KEYS = (
+    # Parent keys for the composite foreign keys below. frame_id / telemetry_id are
+    # already primary keys, so these can only fail on a damaged file; checked first.
+    ("video_frames", ("frame_id", "mission_id"), "idx_vframes_frame_mission"),
+    ("telemetry", ("telemetry_id", "mission_id"), "idx_telemetry_id_mission"),
+)
+V4_MISSION_ANALYSIS = (
+    """CREATE TABLE mission_analyses (
+        mission_id           TEXT PRIMARY KEY REFERENCES missions(mission_id) ON DELETE CASCADE,
+        analysis_version     INTEGER NOT NULL CHECK (analysis_version >= 1),
+        config_fingerprint   TEXT NOT NULL CHECK (length(config_fingerprint) = 64),
+        evidence_fingerprint TEXT NOT NULL CHECK (length(evidence_fingerprint) = 64),
+        reader               TEXT NOT NULL CHECK (length(reader) > 0),
+        settings             TEXT NOT NULL,          -- JSON: what the config fingerprint covers
+        frame_count          INTEGER NOT NULL CHECK (frame_count >= 0),
+        detection_count      INTEGER NOT NULL CHECK (detection_count >= 0),
+        hit_count            INTEGER NOT NULL CHECK (hit_count >= 0),
+        incident_count       INTEGER NOT NULL CHECK (incident_count >= 0),
+        analysed_at          TEXT NOT NULL           -- system time (UTC)
+    )""",
+    # One row per frame of the mission, including frames that could not be evaluated.
+    # location_id NULL = the frame reported no location (never substituted).
+    """CREATE TABLE analysed_frames (
+        frame_id                 TEXT PRIMARY KEY,
+        mission_id               TEXT NOT NULL REFERENCES mission_analyses(mission_id) ON DELETE CASCADE,
+        timestamp                TEXT NOT NULL,
+        location_id              TEXT,
+        telemetry_quality        TEXT NOT NULL
+                                 CHECK (telemetry_quality IN ('EXACT', 'APPROXIMATE', 'MISSING')),
+        telemetry_id             TEXT,
+        telemetry_offset_seconds REAL,
+        battery_pct              REAL CHECK (battery_pct IS NULL OR battery_pct BETWEEN 0 AND 100),
+        altitude_m               REAL CHECK (altitude_m IS NULL OR altitude_m >= 0),
+        unavailable_rules        TEXT NOT NULL,      -- JSON array of rule IDs that could not be evaluated
+        UNIQUE (frame_id, mission_id),
+        FOREIGN KEY (frame_id, mission_id) REFERENCES video_frames(frame_id, mission_id) ON DELETE CASCADE,
+        FOREIGN KEY (telemetry_id, mission_id) REFERENCES telemetry(telemetry_id, mission_id)
+            ON DELETE CASCADE,
+        CHECK ((telemetry_quality = 'MISSING') = (telemetry_id IS NULL)),
+        CHECK ((telemetry_quality = 'MISSING') = (telemetry_offset_seconds IS NULL)),
+        CHECK (telemetry_quality != 'EXACT' OR telemetry_offset_seconds = 0),
+        CHECK (telemetry_id IS NOT NULL OR (battery_pct IS NULL AND altitude_m IS NULL))
+    )""",
+    "CREATE INDEX idx_analysed_frames_mission_ts ON analysed_frames(mission_id, timestamp)",
+    """CREATE TABLE frame_detections (
+        frame_id     TEXT NOT NULL REFERENCES analysed_frames(frame_id) ON DELETE CASCADE,
+        ordinal      INTEGER NOT NULL CHECK (ordinal >= 1),
+        object_type  TEXT NOT NULL CHECK (object_type IN ('person', 'vehicle', 'animal', 'smoke', 'fire')),
+        label        TEXT NOT NULL CHECK (length(label) > 0),
+        colour       TEXT,
+        activity     TEXT,
+        unidentified INTEGER NOT NULL CHECK (unidentified IN (0, 1)),
+        PRIMARY KEY (frame_id, ordinal)
+    )""",
+    f"""CREATE TABLE mission_incidents (
+        incident_id    TEXT PRIMARY KEY,
+        mission_id     TEXT NOT NULL REFERENCES mission_analyses(mission_id) ON DELETE CASCADE,
+        ordinal        INTEGER NOT NULL CHECK (ordinal >= 1),
+        incident_key   TEXT NOT NULL CHECK (length(incident_key) > 0),
+        location       TEXT NOT NULL,
+        level          TEXT NOT NULL CHECK (level IN {_LEVELS}),
+        title          TEXT NOT NULL,
+        reason         TEXT NOT NULL,
+        recommendation TEXT NOT NULL,
+        opened_at      TEXT NOT NULL,
+        last_seen      TEXT NOT NULL,
+        auto_status    TEXT NOT NULL CHECK (auto_status IN ('OPEN', 'CLOSED')),
+        closed_at      TEXT,
+        rule_ids       TEXT NOT NULL,                -- JSON array, ascending
+        UNIQUE (mission_id, ordinal),
+        UNIQUE (incident_id, mission_id),
+        CHECK (incident_id = mission_id || '-I' || printf('%03d', ordinal)),
+        CHECK ((auto_status = 'CLOSED') = (closed_at IS NOT NULL)),
+        CHECK (last_seen >= opened_at)
+    )""",
+    "CREATE INDEX idx_mission_incidents_opened ON mission_incidents(mission_id, opened_at)",
+    f"""CREATE TABLE rule_hits (
+        hit_id         TEXT PRIMARY KEY,
+        frame_id       TEXT NOT NULL,
+        mission_id     TEXT NOT NULL,
+        ordinal        INTEGER NOT NULL CHECK (ordinal >= 1),
+        rule_id        INTEGER NOT NULL CHECK (rule_id >= 1),
+        rule_name      TEXT NOT NULL,
+        level          TEXT NOT NULL CHECK (level IN {_LEVELS}),
+        title          TEXT NOT NULL,
+        reason         TEXT NOT NULL,
+        recommendation TEXT NOT NULL,
+        incident_key   TEXT NOT NULL CHECK (length(incident_key) > 0),
+        location       TEXT NOT NULL,
+        timestamp      TEXT NOT NULL,
+        UNIQUE (frame_id, ordinal),
+        UNIQUE (hit_id, mission_id),
+        FOREIGN KEY (frame_id, mission_id) REFERENCES analysed_frames(frame_id, mission_id)
+            ON DELETE CASCADE,
+        CHECK (hit_id = frame_id || '-H' || printf('%02d', ordinal))
+    )""",
+    "CREATE INDEX idx_rule_hits_mission_ts ON rule_hits(mission_id, timestamp)",
+    # Which hits are the evidence of which incident. Each hit is evidence of exactly
+    # one incident, and both always belong to the same mission.
+    """CREATE TABLE incident_evidence (
+        incident_id TEXT NOT NULL,
+        hit_id      TEXT NOT NULL UNIQUE,
+        mission_id  TEXT NOT NULL,
+        ordinal     INTEGER NOT NULL CHECK (ordinal >= 1),
+        PRIMARY KEY (incident_id, hit_id),
+        UNIQUE (incident_id, ordinal),
+        FOREIGN KEY (incident_id, mission_id) REFERENCES mission_incidents(incident_id, mission_id)
+            ON DELETE CASCADE,
+        FOREIGN KEY (hit_id, mission_id) REFERENCES rule_hits(hit_id, mission_id) ON DELETE CASCADE
+    )""",
+)
+
+
+def _v4_mission_analysis(db: sqlite3.Connection) -> None:
+    for table, columns, index in V4_UNIQUE_KEYS:
+        cols = ", ".join(columns)
+        duplicate = db.execute(
+            f"SELECT {cols} FROM {table} GROUP BY {cols} HAVING COUNT(*) > 1 LIMIT 1").fetchone()
+        if duplicate is not None:
+            # Raised inside the migration transaction: nothing is changed, the version stays as it was.
+            raise DatabaseSchemaError(
+                f"Cannot upgrade to schema version 4: table {table} has duplicate ({cols}) rows. "
+                "The database was not modified; repair or restore it first.")
+        db.execute(f"CREATE UNIQUE INDEX {index} ON {table}({cols})")
+    for statement in V4_MISSION_ANALYSIS:
+        db.execute(statement)
+
+
+# ---------------------------------------------------------------- version 5
+V5_EVIDENCE_PROVENANCE = (
+    # What the perception step looked at. Every analysis so far read TEXT descriptions
+    # (simulated perception); the reader column already names the method ("keyword").
+    # Allowed values are checked by the application: SQLite cannot widen a CHECK later.
+    """ALTER TABLE mission_analyses
+        ADD COLUMN perception_modality TEXT NOT NULL DEFAULT 'TEXT_DESCRIPTION'""",
+    # Parent key for rule_hit_basis' telemetry reference (frame_id is already the key).
+    "CREATE UNIQUE INDEX idx_analysed_frames_frame_telemetry ON analysed_frames(frame_id, telemetry_id)",
+    # Each notification the incident manager produced, in order, and the hit it was
+    # written from. That hit must be evidence of the same incident.
+    f"""CREATE TABLE incident_notifications (
+        notification_id TEXT PRIMARY KEY,
+        incident_id     TEXT NOT NULL,
+        mission_id      TEXT NOT NULL,
+        ordinal         INTEGER NOT NULL CHECK (ordinal >= 1),
+        kind            TEXT NOT NULL CHECK (kind IN ('NEW', 'ESCALATED', 'UPDATED')),
+        level           TEXT NOT NULL CHECK (level IN {_LEVELS}),
+        title           TEXT NOT NULL,
+        reason          TEXT NOT NULL,
+        recommendation  TEXT NOT NULL,
+        timestamp       TEXT NOT NULL,              -- site-local time of the triggering frame
+        hit_id          TEXT NOT NULL,
+        frame_id        TEXT NOT NULL,
+        UNIQUE (incident_id, ordinal),
+        FOREIGN KEY (incident_id, mission_id) REFERENCES mission_incidents(incident_id, mission_id)
+            ON DELETE CASCADE,
+        FOREIGN KEY (incident_id, hit_id) REFERENCES incident_evidence(incident_id, hit_id)
+            ON DELETE CASCADE,
+        CHECK (notification_id = incident_id || '-N' || printf('%02d', ordinal)),
+        CHECK (substr(hit_id, 1, length(frame_id) + 2) = frame_id || '-H')
+    )""",
+    "CREATE INDEX idx_incident_notifications_mission_ts ON incident_notifications(mission_id, timestamp)",
+    "CREATE INDEX idx_incident_notifications_hit ON incident_notifications(hit_id)",
+    # What each hit was decided on. DETECTION / HISTORY items name a detection of the
+    # hit's own frame; a TELEMETRY item names the telemetry matched to that frame.
+    """CREATE TABLE rule_hit_basis (
+        hit_id            TEXT NOT NULL REFERENCES rule_hits(hit_id) ON DELETE CASCADE,
+        ordinal           INTEGER NOT NULL CHECK (ordinal >= 1),
+        kind              TEXT NOT NULL CHECK (kind IN ('DETECTION', 'TELEMETRY', 'HISTORY')),
+        frame_id          TEXT NOT NULL,
+        detection_ordinal INTEGER CHECK (detection_ordinal IS NULL OR detection_ordinal >= 1),
+        telemetry_id      TEXT,
+        facts             TEXT NOT NULL,            -- JSON object: the values the rule compared
+        PRIMARY KEY (hit_id, ordinal),
+        FOREIGN KEY (frame_id, detection_ordinal) REFERENCES frame_detections(frame_id, ordinal)
+            ON DELETE CASCADE,
+        FOREIGN KEY (frame_id, telemetry_id) REFERENCES analysed_frames(frame_id, telemetry_id)
+            ON DELETE CASCADE,
+        CHECK ((kind = 'TELEMETRY') = (detection_ordinal IS NULL)),
+        CHECK ((kind = 'TELEMETRY') = (telemetry_id IS NOT NULL)),
+        CHECK (substr(hit_id, 1, length(frame_id) + 2) = frame_id || '-H')
+    )""",
+)
+V5_TABLES = ("incident_notifications", "rule_hit_basis")
+
+
+def _v5_evidence_provenance(db: sqlite3.Connection) -> None:
+    for statement in V5_EVIDENCE_PROVENANCE:
+        db.execute(statement)
+
+
 Migration = Callable[[sqlite3.Connection], None]
 
 # (version, step). Append only; never edit or reorder a released step.
@@ -225,6 +434,8 @@ MIGRATIONS: tuple[tuple[int, Migration], ...] = (
     (1, _v1_event_memory),
     (2, _v2_video_intelligence),
     (3, _v3_incident_review),
+    (4, _v4_mission_analysis),
+    (5, _v5_evidence_provenance),
 )
 LATEST_VERSION = MIGRATIONS[-1][0]
 
@@ -233,8 +444,17 @@ def schema_version(db: sqlite3.Connection) -> int:
     return int(db.execute("PRAGMA user_version").fetchone()[0])
 
 
-def initialise(db: sqlite3.Connection, migrations: tuple[tuple[int, Migration], ...] = MIGRATIONS) -> None:
-    """Bring the database to the latest schema version. Safe to call on every open."""
+Backup = Callable[[sqlite3.Connection, int], object]
+
+
+def initialise(db: sqlite3.Connection, migrations: tuple[tuple[int, Migration], ...] = MIGRATIONS,
+               backup: Backup = backup_before_upgrade) -> None:
+    """Bring the database to the latest schema version. Safe to call on every open.
+
+    An existing, non-empty database file is copied and the copy verified first
+    (`backup`), under the same write lock as the upgrade; if that fails, nothing
+    is upgraded.
+    """
     latest = migrations[-1][0]
     found = schema_version(db)
     if found > latest:
@@ -250,6 +470,8 @@ def initialise(db: sqlite3.Connection, migrations: tuple[tuple[int, Migration], 
         current = schema_version(db)            # re-read under the write lock
         if current > latest:
             raise DatabaseSchemaError(f"The database moved to schema version {current} while opening.")
+        if current < latest:
+            backup(db, latest)
         for version, step in migrations:
             if version > current:
                 step(db)

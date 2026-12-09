@@ -10,6 +10,7 @@ from collections.abc import Callable
 from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.workspaces import (
     ai_agents,
+    ai_analyst,
     ai_copilot,
     analytics,
     command_center,
@@ -30,6 +31,7 @@ RENDERERS: dict[str, Callable[[DashboardContext], None]] = {
     "Incident center": incident_center.render,
     "Event explorer": event_explorer.render,
     "Video intelligence": video_intelligence.render,
+    "AI analyst": ai_analyst.render,
     "AI copilot": ai_copilot.render,
     "AI agents": ai_agents.render,
     "Analytics": analytics.render,

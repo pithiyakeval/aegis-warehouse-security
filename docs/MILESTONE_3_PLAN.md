@@ -1,6 +1,15 @@
 # Milestone 3 plan: persistent evidence chain, then evidence-grounded incident explanation
 
-Status: **proposal, not implemented.** Written 2026-12-08 after inspecting the code,
+Status: **Stage A implemented (2026-12-08); Stages B–F are proposals, not implemented.**
+Stage A differs from section 4 in a few approved ways, recorded in
+[ADR 0006](architecture/decisions/0006-mission-evidence-chain.md):
+- a sixth table, `analysed_frames`;
+- an evidence fingerprint next to the settings fingerprint;
+- readiness checks;
+- frames without a location are not evaluated (no placeholder location);
+- battery typed `int | float | None`.
+
+Written 2026-12-08 after inspecting the code,
 schema (v3), tests and docs, and after running the pipeline. Baseline at the
 time of writing: 523 tests passed, `ruff check .` clean, `mypy` and `mypy --strict src`
 clean (89 files).

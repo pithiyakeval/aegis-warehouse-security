@@ -32,16 +32,23 @@ def render_sidebar(ctx: DashboardContext) -> None:
 
 def _drone_status(ctx: DashboardContext) -> None:
     last = ctx.last
-    batt = last.battery_pct if last else 0
-    bcol = "#ffd166" if batt < ctx.pipeline.rule_config.battery_low_pct else "#34d399"
+    # A missing reading (no observation yet, or a reading without battery/altitude) shows "—";
+    # it is never drawn as 0 % or treated as low battery.
+    batt = last.battery_pct if last else None
+    alt = last.altitude_m if last else None
+    low = batt is not None and batt < ctx.pipeline.rule_config.battery_low_pct
+    bcol = "#ffd166" if low else "#34d399"
+    width = batt if batt is not None else 0
+    batt_label = f"{batt:.0f}%" if batt is not None else "—"
+    alt_label = f"{alt:.0f} m" if alt is not None else "—"
     st.markdown(
         f'<div class="side-unit"><div class="eyebrow">DRONE · LAST REPORTED (SIMULATED)</div>'
         f'<div class="big">{esc(last.location) if last else "Idle"}'
         f'<span style="color:var(--muted);font-weight:500;font-size:.8rem"> · '
         f'{esc(ZONE_NAME.get(last.location, "")) if last else "no telemetry"}</span></div>'
-        f'<div class="bar"><div style="width:{batt}%;background:{bcol}"></div></div>'
+        f'<div class="bar"><div style="width:{width}%;background:{bcol}"></div></div>'
         f'<div style="display:flex;justify-content:space-between;font-size:.74rem;color:var(--muted)">'
-        f'<span>🔋 {batt if last else "—"}%</span><span>↕ {f"{last.altitude_m:.0f} m" if last else "—"}</span>'
+        f'<span>🔋 {batt_label}</span><span>↕ {alt_label}</span>'
         f'</div></div>',
         unsafe_allow_html=True)
     route = " → ".join(f"**{p}**" if last and last.location == p else p for p in LOCATIONS)

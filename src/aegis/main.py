@@ -8,6 +8,7 @@ passed to ``streamlit run`` (e.g. ``aegis-dashboard --server.port 8600``).
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -45,6 +46,9 @@ def run_api(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default=settings.api_host, help="bind address (default: AEGIS_API_HOST)")
     parser.add_argument("--port", type=int, default=settings.api_port, help="port (default: AEGIS_API_PORT)")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    # The app reads AEGIS_API_HOST when it is imported: pass the actual bind address on, so the
+    # localhost-only analysis write (D8) is left out when --host binds a non-loopback address.
+    os.environ["AEGIS_API_HOST"] = args.host
     uvicorn.run("aegis.interfaces.api.app:app", host=args.host, port=args.port,
                 log_level=settings.log_level.lower())
 

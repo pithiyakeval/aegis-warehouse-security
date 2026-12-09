@@ -39,10 +39,12 @@ from aegis.application.ports import (
 from aegis.core.exceptions import (
     ConflictingRecordError,
     DuplicateRecordError,
+    InvalidInputError,
     InvalidStateTransitionError,
     MissionNotFoundError,
     ProtectedRecordError,
 )
+from aegis.domain.evidence import reserved_mission_id_reason
 from aegis.domain.telemetry import (
     CorrelationQuality,
     FrameTelemetryLink,
@@ -142,6 +144,10 @@ class MissionIngestion:
             raise InvalidStateTransitionError(f"New mission {mission.mission_id}", "NEW", mission.status)
         existing = self._missions.get(mission.mission_id)
         if existing is None:
+            # D10: only NEW IDs are checked, so every stored mission stays valid and replayable.
+            reason = reserved_mission_id_reason(mission.mission_id)
+            if reason is not None:
+                raise InvalidInputError(reason)
             try:
                 self._missions.add(mission)
             except DuplicateRecordError:          # created concurrently: apply the replay policy

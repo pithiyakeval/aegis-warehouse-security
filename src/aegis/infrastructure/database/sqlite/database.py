@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -78,14 +78,14 @@ class SQLiteDatabase:
         if self._connection.in_transaction:
             self._connection.execute("ROLLBACK")
 
-    def query(self, sql: str, args: Sequence[Any] = ()) -> list[sqlite3.Row]:
+    def query(self, sql: str, args: Sequence[Any] | Mapping[str, Any] = ()) -> list[sqlite3.Row]:
         with self._lock:
             try:
                 return self._connection.execute(sql, args).fetchall()
             except sqlite3.OperationalError as exc:
                 raise DatabaseUnavailableError(_UNAVAILABLE) from exc
 
-    def scalar(self, sql: str, args: Sequence[Any] = ()) -> Any:
+    def scalar(self, sql: str, args: Sequence[Any] | Mapping[str, Any] = ()) -> Any:
         with self._lock:
             try:
                 row = self._connection.execute(sql, args).fetchone()

@@ -1,0 +1,49 @@
+# Render Blueprint for the AEGIS dashboard (Streamlit). Prepared, NOT deployed.
+# See docs/DEPLOYMENT.md before using it.
+#
+# - Only the dashboard is deployed. The REST API is localhost-only by design (no
+#   authentication) and is not part of this blueprint.
+# - The AI analyst needs an Ollama-compatible endpoint reachable FROM RENDER, e.g. Ollama's
+#   hosted API (https://ollama.com, API key) or your own server behind HTTPS and a token.
+#   A local Ollama on a laptop is not reachable from Render and must not be exposed to make
+#   it so. Without a reachable model the analyst reports UNAVAILABLE and answers nothing.
+# - The dashboard has no login: anyone with the URL can use it, including the analyst
+#   (which spends model tokens). Share the URL only with reviewers.
+services:
+  - type: web
+    name: aegis-dashboard
+    runtime: python
+    plan: starter            # a persistent disk needs a paid plan; see "disk" below
+    buildCommand: pip install --upgrade pip && pip install .
+    startCommand: >-
+      aegis-dashboard --server.port $PORT --server.address 0.0.0.0 --server.headless true
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.7"
+      - key: AEGIS_ENV
+        value: production
+      - key: AEGIS_LOG_LEVEL
+        value: INFO
+      # Mission and review records on the persistent disk below. Load the demo mission
+      # once from the dashboard (Video intelligence -> Load simulated demo mission).
+      - key: AEGIS_DATABASE_PATH
+        value: /var/data/aegis.db
+      - key: AEGIS_LLM_PROVIDER
+        value: ollama
+      - key: AEGIS_OLLAMA_BASE_URL
+        sync: false          # set in the Render dashboard, e.g. https://ollama.com
+      - key: AEGIS_OLLAMA_MODEL
+        sync: false          # a tool-capable model the endpoint serves
+      - key: AEGIS_OLLAMA_API_KEY
+        sync: false          # secret: entered in the Render dashboard, never committed
+      - key: AEGIS_LLM_TIMEOUT_SECONDS
+        value: "120"
+      - key: AEGIS_LLM_MAX_TOKENS
+        value: "1200"
+      - key: AEGIS_LLM_TEMPERATURE
+        value: "0.2"
+    disk:
+      name: aegis-data
+      mountPath: /var/data
+      sizeGB: 1

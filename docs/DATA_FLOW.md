@@ -35,7 +35,9 @@ Notification[]  {kind, incident_id, level, title, reason, recommendation, frame_
 |---|---|---|
 | Frames, detections, visits, presence | SQLite (`frames`, `detections`) | `:memory:` by default (process lifetime). With `AEGIS_DATABASE_PATH` set to a file, on disk |
 | Rule hits, frame results | `SecurityPipeline.frames` (Python list) | Process / session |
-| Incidents, notifications | `IncidentManager` (Python objects) | Process / session; **not persisted** |
+| Incidents, notifications (scripted-day replay) | `IncidentManager` (Python objects) | Process / session; **not persisted** |
+| Mission analyses: detections, rule hits and their basis, incidents, notifications | SQLite (schema v4 + v5 tables, below) | Same as the mission store |
+| Incident reviews, notes, audit trail | SQLite (`incident_reviews`, `incident_notes`, `incident_audit`) | Same as the mission store |
 | Reviewer, notes, acknowledgement | `st.session_state["aegis_review"]` | Browser session |
 | Missions, video frames, telemetry, correlation results | SQLite (`missions`, `video_frames`, `telemetry`, `frame_telemetry`) | `:memory:` by default (one browser session). With `AEGIS_DATABASE_PATH` set, on disk and kept across restarts |
 | Rule thresholds | `st.session_state` → `RuleConfig` | Browser session |
@@ -61,7 +63,10 @@ because incidents are not persisted yet. The MISSION STORE follows
 Every `RuleHit.frame_id`, `Notification.frame_id`, and
 `Incident.evidence_frame_ids` entry is the `frames.id` of a stored observation.
 The dashboard shows them as `OBS-<id>`. `application.incidents.incident_evidence`
-resolves them back to frames and hits. Future LLM output must cite these IDs.
+resolves them back to frames and hits. These `OBS-n` / `INC-n` references are
+**session-scoped**: they exist only in the browser session that produced them, are never
+persisted evidence, and the evidence resolver reports them as such. Stored missions use the
+typed evidence IDs below; future LLM output must cite those.
 
 # Data flow: mission → frames → telemetry correlation (Milestone 2, Stage 3)
 
@@ -99,13 +104,96 @@ Indexes: frames by (mission, time), time, (location, time); telemetry by (missio
 (drone, time), time; missions by start, (property, start), (drone, start); correlation by
 (mission, quality) and telemetry ID.
 
+## Mission security analysis (schema version 4)
+
+`scripts/analyse_mission.py --mission ID` (or `bootstrap.build_mission_analysis(store).analyse(id)`)
+runs the frames of a finished, correlated mission through the keyword reader, the rules
+engine and `IncidentManager`, and stores the evidence chain in one transaction:
+
+```
+video_frames ─► analysed_frames ─► frame_detections
+                     │
+                     └─► rule_hits ◄── incident_evidence ──► mission_incidents
+```
+
+| Table | Key | Holds |
+|---|---|---|
+| `mission_analyses` | `mission_id` | analysis version, settings and evidence fingerprints, reader, settings JSON, counts, `analysed_at` (UTC) |
+| `analysed_frames` | `frame_id` | time, location as reported (NULL = not reported), correlation quality, telemetry ID and offset, battery and altitude as read (NULL = unknown), rules that could not be evaluated |
+| `frame_detections` | (frame, ordinal) | object type, label, colour, activity, unidentified |
+| `rule_hits` | `<frame_id>-H<nn>` | rule, level, title, reason, recommendation, incident key, location, time |
+| `mission_incidents` | `<mission>-I<nnn>` | key, location, level, title, reason, recommendation, opened/last seen, OPEN/CLOSED (automatic, not the review status), close time, rule IDs |
+| `incident_evidence` | (incident, hit) | which hits are the evidence of which incident, in order; each hit belongs to exactly one incident |
+
+No record can point into another mission. Most foreign keys are composite with
+`mission_id`. The rest link through IDs that belong to exactly one mission:
+`frame_detections` (and, in v5, `rule_hit_basis`) refer to their frame or rule hit by ID
+alone, and CHECK constraints make those IDs embed the mission. A frame ID must be
+`<mission_id>-F<number>`, a rule hit ID `<frame_id>-H<nn>`, and a v5 basis or notification
+row's hit ID must start with its own frame ID. Every foreign key cascades from the mission,
+so removing the simulated demo still works.
+A frame with no battery reading has rule 6 recorded as unavailable. A frame with no
+location is not evaluated at all; its detections are kept. A second analysis with the
+same settings and evidence writes nothing; one with different settings or evidence is
+refused and the stored analysis is kept. See ADR 0006.
+
+## Evidence provenance and the derived timeline (schema version 5, analysis version 2)
+
+Version 2 of the analysis also records, in the same transaction:
+
+| Table | Key | Holds |
+|---|---|---|
+| `incident_notifications` | `<incident_id>-N<nn>` | NEW / ESCALATED / UPDATED, the incident's level then, title, reason, recommendation, the triggering hit and frame, site-local time |
+| `rule_hit_basis` | (hit, ordinal) | DETECTION (which detection of the frame), TELEMETRY (rule 6: the frame's analysed telemetry record) or HISTORY (rules 4 and 7: earlier sightings), with the facts the rule evaluated as JSON |
+
+`mission_analyses.perception_modality` is `TEXT_DESCRIPTION`: detections are read from the
+frame's text by the `keyword` reader (simulated perception, no image analysed).
+
+```
+rule_hits ─► rule_hit_basis ─► frame_detections | analysed_frames.telemetry_id
+incident_evidence ─► incident_notifications
+```
+
+**Evidence IDs** (ADR 0007): mission ID; frame `<m>-F000123`; telemetry `<m>-T000045`;
+detection `<frame>-D01`; rule hit `<frame>-H01`; incident `<m>-I001`; notification
+`<incident>-N01`; audit entry `AUD-<n>`. `EvidenceService.resolve` returns the one stored
+record an ID names, or reports it as not found, session-scoped (`OBS-n`, `INC-n`), or
+ambiguous (more than one stored reading; listed, never guessed). New mission IDs may not end
+in an evidence suffix (D10); existing ones are kept.
+
+**The event timeline is derived, not stored.** `EvidenceService.events` builds it from the
+tables above on every request: mission start, frames, detections, rule hits, incidents opened
+and closed, notifications, mission end, then human review actions. Events are ordered by
+site-local time and then cause before effect; review actions have only a UTC system time and
+come last. Each event lists the evidence IDs it is derived from.
+
+**Every read states its provenance and limitations**: simulated or recorded data, perception
+modality and method, producer, analysis version, fingerprints, and notes such as "detections
+were read from TEXT descriptions" or "analysis version 1: notifications and basis were not
+recorded". A version 1 analysis is served unchanged.
+
+**The scripted day as a mission.** `python scripts/load_scripted_mission.py --database FILE
+[--analyse]` stores the eleven scripted observations as the simulated mission
+`AEGIS-SCRIPTED-DAY` (11 frames, 11 telemetry records, all EXACT). Its analysis gives the same
+9 rule hits, 5 incidents and 6 notifications as the dashboard replay (tested). Session reviews
+are not merged into it.
+
 ## Migrations
 
 `PRAGMA user_version` records the schema version: 0 = unversioned (anything written
-before Stage 3), 1 = event memory (`frames`, `detections`), 2 = video intelligence.
+before Stage 3), 1 = event memory (`frames`, `detections`), 2 = video intelligence,
+3 = incident review, 4 = mission security analysis, 5 = notifications, rule-hit basis and
+perception modality. Version 4 is frozen: new tables go into new versions.
 Opening a database applies the missing versions, each in one `BEGIN IMMEDIATE`
 transaction together with the version bump. An older file keeps all its rows. A file
 with a newer version than the code is refused and left untouched.
+
+**Backup before upgrade.** Before a file database with data is upgraded, a copy is
+written next to it as `<name>.pre-v<N>-<UTC time>.backup.db`, under the migration's write
+lock, and verified (integrity check, schema version, row count and content digest of every
+table). If the backup cannot be made or verified within 60 seconds, the upgrade is refused
+and the database is not modified. Backups are not tracked by Git and are not deleted
+automatically. In-memory and empty databases need no backup.
 
 ## Stable identifiers
 
@@ -154,7 +242,9 @@ frame with no stored result shows as "not correlated", not as a match.
 ## Known limitations
 
 - No live drone, camera or video stream. Frame descriptions are text.
-- Mission frames do not yet produce detections, rule hits or incidents (Stage 4).
+- Mission frames produce detections, rule hits and incidents only when the mission is
+  analysed (`scripts/analyse_mission.py` or `POST /missions/{id}/analysis`), and only from the
+  frame TEXT. The dashboard does not show stored mission incidents yet.
 - Search over mission frames is substring search on the description (no object-level
   search, no embeddings).
 - `import_recording` writes one transaction per frame. Fine for demo-sized missions;

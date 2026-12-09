@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from aegis.domain.security_rules.entities import Level
+from aegis.domain.security_rules.entities import Level, RuleHit
 
 
 @dataclass
@@ -18,6 +18,9 @@ class Notification:
     reason: str
     recommendation: str
     frame_id: int | None = None   # evidence: the frame that caused this notification
+    # The exact rule hit this notification was written from (its title, reason and
+    # recommendation). Provenance only: excluded from equality and repr.
+    trigger: RuleHit | None = field(default=None, compare=False, repr=False)
 
     def headline(self) -> str:
         return f"[{self.level.name}] {self.title}"

@@ -29,6 +29,14 @@ MissionIdPath = Annotated[str, Path(pattern=IDENTIFIER_PATTERN, max_length=64,
 FrameIdPath = Annotated[str, Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}-F[0-9]{6,9}$", max_length=80,
                                   description="Frame ID: `<mission_id>-F<frame number, 6+ digits>`.",
                                   examples=["AEGIS-DEMO-001-F012811"])]
+IncidentIdPath = Annotated[str, Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}-I[0-9]{3,9}$", max_length=80,
+                                     description="Mission incident ID: `<mission_id>-I<ordinal, 3+ digits>`.",
+                                     examples=["AEGIS-SCRIPTED-DAY-I001"])]
+EvidenceIdPath = Annotated[str, Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$", max_length=120,
+                                     description="Any evidence ID: mission, frame (`-F`), telemetry (`-T`), "
+                                                 "detection (`-D`), rule hit (`-H`), incident (`-I`), "
+                                                 "notification (`-N`) or audit entry (`AUD-n`).",
+                                     examples=["AEGIS-SCRIPTED-DAY-F000003-H01"])]
 
 
 class PaginationMeta(BaseModel):
@@ -97,6 +105,8 @@ def time_range(
 
 # Documented error responses, reused by the routers.
 def errors(*statuses: int) -> dict[int | str, dict[str, Any]]:
-    text = {400: "Request rejected", 404: "Not found", 409: "Conflicts with the current state",
-            422: "Invalid request", 500: "Unexpected server error", 503: "Database unavailable"}
+    text = {400: "Request rejected", 403: "Refused: accepted only from the local machine", 404: "Not found",
+            409: "Conflicts with the current state", 422: "Invalid request", 500: "Unexpected server error",
+            502: "The language model returned an unusable reply",
+            503: "Database or language model unavailable"}
     return {s: {"model": ErrorResponse, "description": text[s]} for s in statuses}

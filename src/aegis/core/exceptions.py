@@ -53,6 +53,62 @@ class MissionNotFoundError(RecordNotFoundError):
         super().__init__(f"Mission {mission_id} does not exist.")
 
 
+class EvidenceNotFoundError(RecordNotFoundError):
+    """No stored evidence has this ID (or the ID is not a valid evidence ID)."""
+
+
+class AmbiguousEvidenceIdError(AegisError):
+    """An evidence ID names more than one stored record. It is never resolved by guessing.
+
+    ``candidates`` lists every matching reading as (kind, mission ID or None).
+    """
+
+    def __init__(self, message: str, candidates: tuple[tuple[str, str | None], ...]) -> None:
+        super().__init__(message)
+        self.candidates = candidates
+
+
+class SessionScopedEvidenceError(AegisError):
+    """The ID names a dashboard-session record (OBS-n, INC-n), which is never persisted evidence."""
+
+
+class MissionNotReadyError(AegisError):
+    """The mission cannot be analysed yet (still running, or telemetry not correlated).
+
+    Nothing was written.
+    """
+
+
+class LLMUnavailableError(AegisError):
+    """The configured language model cannot be used: not configured, unreachable, timed out,
+    or the model is missing. Nothing was generated; AEGIS never substitutes a fake answer."""
+
+
+class LLMTemporarilyUnavailableError(LLMUnavailableError):
+    """The provider is rate limited, out of quota, overloaded, down or slow: the same request may
+    succeed later or on another provider. Never raised for a rejected key, a missing model or a
+    malformed reply. ``retry_after`` is the provider's suggested wait in seconds, if it gave one."""
+
+    def __init__(self, message: str, *, retry_after: float | None = None, rate_limited: bool = False) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.rate_limited = rate_limited  # True: a rate limit or quota (HTTP 429/413); False: an outage
+
+
+class LLMResponseError(AegisError):
+    """The language model answered, but not in a form AEGIS can use (invalid JSON, wrong shape)."""
+
+
+class LLMStructuredOutputError(LLMResponseError):
+    """The provider could not produce the requested structured (JSON-schema) output, e.g. Groq's
+    HTTP 400 ``json_validate_failed``. Raised only for requests that asked for a response format.
+    ``code`` is the provider's error code; the model's raw failed output is never kept."""
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 class DuplicateRecordError(AegisError):
     """A record with this identity is already stored. Nothing was written."""
 

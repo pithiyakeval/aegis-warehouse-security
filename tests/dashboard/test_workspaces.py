@@ -23,6 +23,7 @@ MARKER = {
     "Overview": "System health", "Command center": "Live picture", "Live operations": "Status board",
     "Warehouse map": "not to scale and not georeferenced", "Incident center": "incident(s)** of",
     "Event explorer": "matching observation(s)", "Video intelligence": "STORED MISSIONS",
+    "AI analyst": "checks every evidence ID the model cites",
     "AI copilot": "deterministic keyword retrieval", "AI agents": "Rule catalogue",
     "Analytics": "Detection distribution", "System settings": "Configuration",
 }
@@ -327,6 +328,15 @@ def test_analytics_empty_states_after_reset(app):
     assert "No incidents in this session." in body and "No missions are stored." in body
 
 
+def test_drone_panel_shows_the_last_reading_and_a_dash_when_there_is_none(app):
+    panel = next(m.value for m in app.sidebar.markdown if "side-unit" in m.value)
+    assert "🔋 15%" in panel and "↕ 25 m" in panel                    # scripted day ends at 15 % / 25 m
+    go(app, "System settings")
+    click(app, "settings_reset")
+    panel = next(m.value for m in app.sidebar.markdown if "side-unit" in m.value)
+    assert "🔋 —" in panel and "↕ —" in panel and "width:0%" in panel
+
+
 def test_settings_show_configuration_and_never_other_environment_values(app, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-do-not-show-1234")
     go(app, "System settings")
@@ -334,7 +344,9 @@ def test_settings_show_configuration_and_never_other_environment_values(app, mon
     assert "AEGIS_DATABASE_PATH" in set(config["Environment variable"])
     shown = text_of(app) + "".join(t.to_csv() for t in (frames_of(d.value) for d in app.dataframe))
     assert "sk-test-do-not-show-1234" not in shown and "ANTHROPIC_API_KEY" not in shown
-    assert "Schema version 3" in text_of(app)
+    from aegis.bootstrap.container import LATEST_SCHEMA_VERSION
+    expected = f"Schema version {LATEST_SCHEMA_VERSION} (this build expects {LATEST_SCHEMA_VERSION})."
+    assert expected in text_of(app)                         # the store was migrated to this build's schema
 
 
 # ---- error states -------------------------------------------------------------

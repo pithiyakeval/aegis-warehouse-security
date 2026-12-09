@@ -66,8 +66,13 @@ class Detection(BaseModel):
 class ParsedObservation(BaseModel):
     timestamp: datetime
     location: str                   # where the DRONE is (= what the camera covers)
-    altitude_m: float
-    battery_pct: int
+    # None = not available (e.g. a stored video frame with no matching telemetry).
+    # Never filled in with a guess: rules that need the value skip the frame, and
+    # the caller records that they could not be evaluated. A typed Observation
+    # always has both. Battery keeps the source's precision: an int stays an int
+    # and a telemetry reading such as 19.7 stays 19.7.
+    altitude_m: float | None
+    battery_pct: int | float | None
     detections: list[Detection]     # empty list = quiet frame
     raw_text: str                   # keep the original, always
     reader: str                     # "keyword" or (later) "llm"

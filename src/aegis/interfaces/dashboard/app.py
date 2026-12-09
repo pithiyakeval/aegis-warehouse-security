@@ -22,6 +22,7 @@ from aegis.interfaces.dashboard.components.cards import esc
 from aegis.interfaces.dashboard.constants import NAVIGATION, WORKSPACES
 from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.formatting import ts_short
+from aegis.interfaces.dashboard.health import llm_chip
 from aegis.interfaces.dashboard.sidebar import render_sidebar
 from aegis.interfaces.dashboard.state import init_session_state, settings, ss
 from aegis.interfaces.dashboard.styles import inject_styles
@@ -33,6 +34,7 @@ log = logging.getLogger(__name__)
 def render_header(ctx: DashboardContext, page: str) -> None:
     workspace = WORKSPACES[page]
     last = f"last observation {ts_short(ctx.last.timestamp)}" if ctx.last else "no observations yet"
+    llm_text, llm_title = llm_chip()
     left, right = st.columns([5, 1.1], vertical_alignment="bottom")
     left.markdown(
         f'<div class="topbar"><div><div class="eyebrow">AEGIS · WAREHOUSE SECURITY OPERATIONS</div>'
@@ -40,8 +42,7 @@ def render_header(ctx: DashboardContext, page: str) -> None:
         f'<div class="status">'
         f'<span class="chip" title="Observations are a scripted demo replay">DATA · SIMULATED</span>'
         f'<span class="chip" title="No drone or camera is connected">DRONE LINK · OFFLINE</span>'
-        f'<span class="chip" title="The copilot is deterministic; no LLM provider exists in this build">'
-        f'LLM · NOT CONFIGURED</span>'
+        f'<span class="chip" title="{esc(llm_title)}">{esc(llm_text)}</span>'
         f'<span class="chip mono">{esc(last)}</span></div></div>', unsafe_allow_html=True)
     # A rerun re-reads every store, so this is a real refresh of the stored data.
     right.button("↻ Refresh data", key="refresh", width="stretch",
@@ -103,8 +104,8 @@ def main() -> None:
         ss.flash = None
     current.run()
     st.markdown('<div class="footnote">AEGIS · observations are a scripted simulation · stored missions are '
-                'imported or simulated records · no live drone, video stream, LLM or autonomous agent is '
-                'connected</div>', unsafe_allow_html=True)
+                'imported or simulated records · no live drone or video stream is connected · the AI analyst '
+                'is a language model whose answers are interpretation, checked against cited evidence</div>', unsafe_allow_html=True)
 
 
 if __name__ == "__main__":

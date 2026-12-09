@@ -16,7 +16,7 @@ from aegis.interfaces.dashboard.components.cards import empty, notice, section, 
 from aegis.interfaces.dashboard.components.tables import show_table
 from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.formatting import ts_short
-from aegis.interfaces.dashboard.health import LLM, VISION, mission_store_status
+from aegis.interfaces.dashboard.health import VISION, llm_component, mission_store_status
 from aegis.interfaces.dashboard.services import execution_trace
 from aegis.interfaces.dashboard.state import full_day_pipeline, navigate, ss, swap_pipeline
 
@@ -48,16 +48,18 @@ def _components(ctx: DashboardContext) -> list[ComponentStatus]:
                         "this session.", probed=True),
         mission_store_status(),
     ]
-    return [*computed, LLM, VISION,
+    return [*computed, llm_component(), VISION,
             declared("Autonomous agent runtime", ComponentState.NOT_CONFIGURED,
-                     "No agent orchestration exists. Nothing acts without an operator.")]
+                     "Nothing runs on its own. The AI analyst is a bounded, operator-triggered loop of "
+                     "read-only evidence tools; it changes no record and dispatches nothing.")]
 
 
 def render(ctx: DashboardContext) -> None:
-    notice("AEGIS runs <b>no autonomous agents</b>. These are deterministic workflow components; activity "
-           "figures are measured from the current session. Any future LLM step must stay read-only and require "
-           "human approval for closing incidents, changing severity or dispatching.", kind="warn",
-           label="HUMAN-REVIEWED")
+    notice("AEGIS runs <b>no autonomous agents</b>. The pipeline components are deterministic; activity "
+           "figures are measured from the current session. The one language-model component, the <b>AI "
+           "analyst</b>, answers an operator's question with read-only evidence tools (at most 4 rounds and 8 "
+           "tool calls). Closing incidents, changing severity or dispatching stays a human decision.",
+           kind="warn", label="HUMAN-REVIEWED")
     section("Components", "Measured activity (probed) and build capabilities (declared)")
     comps = _components(ctx)
     for start in range(0, len(comps), 4):
@@ -69,7 +71,7 @@ def render(ctx: DashboardContext) -> None:
     a, b, c, d = st.columns(4)
     a.button("Re-run the scripted day", key="ag_rerun", on_click=rerun_day, width="stretch",
              help="Rebuilds the in-memory pipeline from the scripted observations with the sidebar thresholds")
-    b.button("Ask the copilot ↗", key="ag_copilot", on_click=navigate, args=("AI copilot",), width="stretch")
+    b.button("Ask the AI analyst ↗", key="ag_copilot", on_click=navigate, args=("AI analyst",), width="stretch")
     c.button("Re-run telemetry correlation ↗", key="ag_correlate", on_click=navigate, args=("Video intelligence",),
              width="stretch", help="Correlation runs per mission in Video intelligence")
     d.button("Inspect rule hits ↗", key="ag_events", on_click=navigate, args=("Event explorer",),

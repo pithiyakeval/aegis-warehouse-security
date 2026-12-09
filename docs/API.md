@@ -1,7 +1,8 @@
 # AEGIS REST API (v1)
 
-A FastAPI layer over the existing mission-store use cases (`MissionIngestion`,
-`MissionQueries`). It adds no business rules. The routers translate HTTP into
+A FastAPI layer over the existing application services (`MissionIngestion`,
+`MissionQueries`, and since Phase 1 `EvidenceService` and `MissionAnalysis`). It adds no
+business rules. The routers translate HTTP into
 use-case calls and translate results and errors back.
 
 > **What it is and is not.** The API serves *stored* missions, frames and telemetry.
@@ -9,6 +10,18 @@ use-case calls and translate results and errors back.
 > with the frame (simulated perception), not computer vision. Frame search is plain-text
 > substring search, not object detection. The demo mission `AEGIS-DEMO-001` is generated
 > data (`"simulated": true`).
+>
+> **Security analysis is deterministic.** `POST /missions/{id}/analysis` runs the keyword
+> reader over the frame TEXT, the security rules and the incident correlation engine. No
+> language model, no agent and no computer vision is involved; every response states this in
+> `provenance` (`perception_modality: TEXT_DESCRIPTION`, `perception_method: keyword`) and
+> `limitations`.
+>
+> **The AI analyst is the one language-model feature.** `POST /missions/{id}/analyst/questions`
+> sends a question to the configured Ollama model, which calls read-only evidence tools; AEGIS runs
+> the tools and validates every evidence ID the model cites. It is localhost-only, and answers
+> `503 LLM_UNAVAILABLE` when the model is not running. See
+> [AI_AGENT_ARCHITECTURE.md](AI_AGENT_ARCHITECTURE.md).
 >
 > **There is no authentication.** Run it on `127.0.0.1` only (the default). See
 > [SECURITY.md](SECURITY.md#http-api).
@@ -105,6 +118,16 @@ It appears in the server log next to the failure.
 | GET | `/api/v1/missions/{mission_id}/timeline` | Start, frames (paginated), end | 200 |
 | GET | `/api/v1/missions/{mission_id}/correlations` | Each frame's stored telemetry match | 200 |
 | POST | `/api/v1/missions/{mission_id}/correlate` | Re-run correlation with the configured tolerance | 200 |
+| GET | `/api/v1/missions/{mission_id}/analysis` | Stored analysis: version, fingerprints, counts, provenance, limitations | 200 |
+| POST | `/api/v1/missions/{mission_id}/analysis` | Analyse a finished, correlated mission. **Localhost only** (below) | 201 (new) / 200 (identical) |
+| GET | `/api/v1/missions/{mission_id}/incidents` | Stored incidents with review status; filters `min_level`, `auto_status` | 200 |
+| GET | `/api/v1/incidents/{incident_id}` | Incident dossier: hits, basis, frames, detections, telemetry, notifications, review; `max_frames` | 200 |
+| GET | `/api/v1/incidents/{incident_id}/review` | Human review, notes and audit trail (read-only) | 200 |
+| GET | `/api/v1/missions/{mission_id}/events` | Derived event timeline; filters `kind` (repeatable), `start_time`, `end_time` | 200 |
+| GET | `/api/v1/frames/{frame_id}/evidence` | One frame's detections, hits, basis, incidents and notifications | 200 |
+| GET | `/api/v1/evidence/{evidence_id}` | Resolve any evidence ID to its stored record | 200 |
+| GET | `/api/v1/analyst/status` | Probe the configured language model: reachable, installed, tool calling. **Localhost only** | 200 |
+| POST | `/api/v1/missions/{mission_id}/analyst/questions` | Ask the AI analyst; body `{"question", "conversation"?}`. **Localhost only** | 200 |
 
 Notes:
 
@@ -122,6 +145,63 @@ Notes:
   remove the simulated demo mission, use `python scripts\load_demo_mission.py --reset`,
   which refuses to delete real missions.
 
+### Security analysis and evidence (Phase 1)
+
+- **Evidence IDs** are stable and derived from the records: frame `<mission>-F000123`,
+  telemetry `<mission>-T000045`, detection `<frame>-D01`, rule hit `<frame>-H01`, incident
+  `<mission>-I001`, notification `<incident>-N01`, audit entry `AUD-<n>`. `OBS-n` and `INC-n`
+  are dashboard-session references; they are never persisted and the resolver answers
+  `404 SESSION_SCOPED_EVIDENCE`.
+- **The resolver never guesses.** An ID that names more than one stored record (possible only
+  for mission IDs created before Phase 1) is `409 AMBIGUOUS_EVIDENCE_ID`, with every reading in
+  `details.candidates` (`kind`, `mission_id`).
+- **Analysis is idempotent.** Only COMPLETED or FAILED missions whose frames all have an
+  up-to-date correlation are analysed (`409 MISSION_NOT_READY` otherwise). Repeating the POST
+  with the same settings and evidence returns 200 `UNCHANGED` and writes nothing. Different
+  settings, evidence or analysis version is `409 CONFLICTING_RECORD`; the stored analysis is kept.
+- **Localhost only (D8).** `POST /missions/{id}/analysis` exists only when `AEGIS_API_HOST`
+  (or `aegis-api --host`) is a loopback address (`127.0.0.0/8`, `::1`, `localhost`); otherwise it
+  is absent from the app and from OpenAPI (405). It also refuses any client whose address is not
+  loopback with `403 LOCALHOST_ONLY`. There are no review write endpoints: review changes are made
+  in the dashboard until authentication exists (Phase 7).
+- **Analysis versions.** Version 2 stores the notifications and the basis of every rule hit
+  (detection, telemetry or history facts). A version 1 analysis is served unchanged with a
+  limitation note and has no notifications or basis.
+- **Events are derived**, never stored: mission start/end, frames, detections, rule hits,
+  incidents opened/closed, notifications and review actions, in causal order. `start_time` is
+  inclusive and `end_time` **exclusive**. Review actions carry only a UTC `recorded_at`, so a time
+  filter leaves them out.
+- **Dossier.** `allowed_ids` lists exactly the evidence IDs the dossier contains (plus every hit
+  ID of the incident, also when `truncated`); `fingerprint` is a SHA-256 of the dossier content,
+  identical for identical stored evidence.
+- **Levels** are names: `LOW` < `MEDIUM` < `HIGH` < `CRITICAL`.
+
+### AI analyst
+
+- **What it does.** The model receives the question, the mission summary and nine read-only
+  tools (`search_frames`, `get_frame_details`, `get_mission_details`, `search_telemetry`,
+  `get_mission_timeline`, `get_correlated_evidence`, `search_incidents`, `get_incident_details`,
+  `get_mission_summary`). AEGIS executes the calls the model makes, through `EvidenceService` and
+  `MissionQueries`: at most 4 rounds and 8 executions per question, at most 10 results per search.
+  The model never reads the database.
+- **The answer** (`response`) has `answer`, `summary`, `findings` (title, explanation, severity,
+  occurred_at, evidence_ids, and `evidence`: the stored records behind those IDs), `incidents`
+  (stored records), `evidence_ids`, `recommendations`, `tools_used`, `tool_trace`, `limitations`,
+  `confidence`, `model`, `rounds` and `removed_citations`.
+- **Citations are checked.** A cited ID must have been returned by a tool in this question, or
+  in an earlier turn and re-verified now. Anything else is removed (from findings and from the
+  text) and listed in `removed_citations`; a finding left with no evidence is dropped. A finding
+  time that matches no retrieved record is replaced by the cited record's time.
+- **Follow-ups.** Send the returned `conversation` back with the next question. Earlier IDs are
+  re-checked against the database each turn, so an edited conversation cannot add citations.
+- **Nothing is written.** The analyst only reads evidence.
+- **Localhost only.** Both routes exist only on a loopback-bound API and refuse other clients
+  (`403 LOCALHOST_ONLY`): the API has no authentication and every question spends model compute.
+- **Slow on CPU.** One question makes 2 to 6 model requests. On a CPU-only laptop the four
+  demonstration questions took 226 to 369 s each with `ministral-3:3b` (see
+  [DEMO_SCENARIOS.md](DEMO_SCENARIOS.md)); set `AEGIS_LLM_TIMEOUT_SECONDS` (per request)
+  accordingly.
+
 ## Error codes
 
 | HTTP | `code` | When |
@@ -129,6 +209,12 @@ Notes:
 | 404 | `MISSION_NOT_FOUND` | The mission ID does not exist |
 | 404 | `FRAME_NOT_FOUND` | The frame ID does not exist |
 | 404 | `RECORD_NOT_FOUND` | Another referenced record does not exist |
+| 404 | `ANALYSIS_NOT_FOUND` | The mission exists but has not been analysed |
+| 404 | `EVIDENCE_NOT_FOUND` | No stored evidence has this ID (incident, frame evidence, resolver) |
+| 404 | `SESSION_SCOPED_EVIDENCE` | `OBS-n` / `INC-n`: a dashboard-session reference, never persisted |
+| 403 | `LOCALHOST_ONLY` | The analysis POST or an AI analyst route was called from another machine |
+| 409 | `AMBIGUOUS_EVIDENCE_ID` | The ID names more than one stored record; `details.candidates` lists them |
+| 409 | `MISSION_NOT_READY` | The mission is not finished, or its correlation is missing or out of date |
 | 404 | `NOT_FOUND` | No such route |
 | 405 | `METHOD_NOT_ALLOWED` | The route exists but not with this method |
 | 409 | `CONFLICTING_RECORD` | The ID already exists with different details; nothing changed |
@@ -144,8 +230,11 @@ Notes:
 | 500 | `DATA_INTEGRITY_ERROR` | Stored data failed re-validation; investigate the database |
 | 500 | `INTERNAL_ERROR` | Unexpected failure. `details.request_id` matches the server log |
 | 503 | `DATABASE_UNAVAILABLE` | The database could not be opened, is busy or locked. Retry after `Retry-After` seconds |
+| 503 | `LLM_UNAVAILABLE` | The AI analyst is disabled (`AEGIS_LLM_PROVIDER=none`), or the model is unreachable, not installed or timed out. The message says which |
+| 502 | `LLM_BAD_RESPONSE` | The model endpoint returned something that is not a usable reply |
 
-500 and 503 messages are fixed strings. SQL, file paths, stack traces, environment
+500 and 503 database messages are fixed strings. LLM messages name the endpoint, model and
+timeout, never the API key or the prompt. SQL, file paths, stack traces, environment
 values and secrets are never included in responses.
 
 ## Examples (PowerShell)
@@ -157,6 +246,24 @@ Invoke-RestMethod "$api/missions/AEGIS-DEMO-001"
 Invoke-RestMethod "$api/missions/AEGIS-DEMO-001/frames?location=Zone%20C&page_size=5"
 Invoke-RestMethod "$api/missions/AEGIS-DEMO-001/frames/search?q=white%20van"
 Invoke-RestMethod "$api/frames/AEGIS-DEMO-001-F012811"
+
+# Security analysis and evidence (the POST works only from this machine)
+Invoke-RestMethod "$api/missions/AEGIS-DEMO-001/analysis" -Method Post
+Invoke-RestMethod "$api/missions/AEGIS-DEMO-001/incidents?min_level=HIGH"
+Invoke-RestMethod "$api/incidents/AEGIS-DEMO-001-I002"
+Invoke-RestMethod "$api/missions/AEGIS-DEMO-001/events?kind=RULE_HIT&kind=NOTIFICATION"
+Invoke-RestMethod "$api/evidence/AEGIS-DEMO-001-I002-N01"
+
+# AI analyst (localhost only; needs Ollama running; can take minutes on a CPU)
+Invoke-RestMethod "$api/analyst/status"
+$q = @{ question = "Investigate Gate A. What happened there, when, and how serious was it?" } | ConvertTo-Json
+$a = Invoke-RestMethod "$api/missions/AEGIS-DEMO-001/analyst/questions" -Method Post -Body $q `
+    -ContentType "application/json" -TimeoutSec 1800
+$a.response.findings
+$q2 = @{ question = "Which evidence supports your most serious finding?"; conversation = $a.conversation } |
+    ConvertTo-Json -Depth 10
+Invoke-RestMethod "$api/missions/AEGIS-DEMO-001/analyst/questions" -Method Post -Body $q2 `
+    -ContentType "application/json" -TimeoutSec 1800
 
 $body = @{ mission_id = "MSN-2026-12-09-01"; mission_name = "Night patrol"; source_id = "cam-1";
            drone_id = "drone-01"; property_id = "warehouse-1" } | ConvertTo-Json
@@ -176,6 +283,10 @@ The collection is [`docs/postman/AEGIS_API.postman_collection.json`](postman/AEG
 4. Run requests individually, or use **Run collection**. Run the *Video Frames* folder's
    "List frames" before "Get frame": it stores `frame_id`. The create requests generate a
    fresh `new_mission_id` / `failed_mission_id` each run, so they never conflict.
+5. Run the *Analysis* folder before *Incidents* and *Evidence*: "List incidents" stores
+   `incident_id`, and "Incident dossier" stores `hit_id` and `evidence_frame_id`.
+6. The *AI Analyst* folder needs Ollama running with the configured model. A question can take
+   minutes on a CPU: raise Postman's request timeout (Settings → General → Request timeout).
 
 Each request has tests for the status code and response shape. A test
 (`tests/api/test_openapi.py`) checks that every request in the collection matches a
@@ -187,8 +298,8 @@ returns.
 | Module | Role |
 |---|---|
 | `interfaces/api/app.py` | `create_app(settings)`, lifespan (one mission store per process), CORS, request IDs |
-| `interfaces/api/dependencies.py` | Providers for settings, `MissionQueries`, `MissionIngestion` |
+| `interfaces/api/dependencies.py` | Providers for settings, `MissionQueries`, `MissionIngestion`, `EvidenceService`, `MissionAnalysis`, the chat model and the analyst; the loopback-client check |
 | `interfaces/api/errors.py` | Exception → status/code mapping and the error envelope |
-| `interfaces/api/routers/` | `health`, `missions`, `frames`, `telemetry` |
-| `interfaces/api/schemas/` | Request/response models; `common.py` holds pagination, time filters, ID patterns |
+| `interfaces/api/routers/` | `health`, `missions`, `frames`, `telemetry`, `analysis` (read router + loopback-only write router), `incidents`, `evidence`, `analyst` (loopback-only) |
+| `interfaces/api/schemas/` | Request/response models; `common.py` holds pagination, time filters, ID patterns; `evidence.py` the Phase 1 evidence responses |
 | `main.py` | `aegis-api` console command (`run_api`) |

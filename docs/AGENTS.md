@@ -1,9 +1,12 @@
-# Agent architecture (planned, not implemented)
+# Agent architecture
 
-**Status: no LLM, agent runtime, or tool registry exists in this codebase.**
-The dashboard's "AI agents" page shows a capability map and the execution trace
-of the deterministic pipeline. This document defines the boundaries future agent
-work must respect.
+**Status: one language-model feature exists, the AI analyst** (see
+[AI_AGENT_ARCHITECTURE.md](AI_AGENT_ARCHITECTURE.md)). It is a single, bounded,
+operator-triggered loop: a model (Ollama) chooses among nine read-only evidence tools, and
+AEGIS executes them and validates the citations. There is no autonomous agent, multi-agent
+system or workflow engine. The dashboard's "AI agents" page shows the deterministic pipeline's
+components and execution trace. This document defines the boundaries agent work must respect;
+the plan below is kept for reference and was only partly followed.
 
 ## Principles
 
@@ -27,14 +30,19 @@ work must respect.
 | 4 | Read-only copilot | Typed tools (`search_observations`, `get_incident`, `get_zone_activity`, …) with `application/copilot.py` as fallback |
 | 4+ | Response planning | Proposes actions as records that need human approval; never executes them |
 
-## Placement
+## Placement (as built)
 
 ```
 src/aegis/
-  application/ports.py           LLMProvider protocol (structured output, timeouts, usage)
-  infrastructure/llm/            provider adapters (Ollama first, then Anthropic, OpenAI-compatible)
-  agents/                        tools, typed state, workflows, prompts (call application only)
+  domain/llm.py                  chat DTOs shared by the port and the adapter
+  application/analyst/llm.py     ChatModel protocol (tools, JSON-schema output, max tokens, status)
+  application/analyst/tools.py   the nine typed read-only tools (call EvidenceService / MissionQueries)
+  application/analyst/agent.py   the bounded loop, prompts and citation validation
+  infrastructure/llm/ollama.py   the Ollama adapter (the only provider)
 ```
+
+The planned `agents/` package was not created: the tools and the loop are application
+use cases like the others, and the architecture test keeps LLM SDKs out of that layer.
 
 LangGraph will be evaluated in Milestone 4, once workflows need branching,
 checkpointing, or resumable human approval. Until then, plain typed Python

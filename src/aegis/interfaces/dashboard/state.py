@@ -11,11 +11,14 @@ links and the URL change the page directly. ``nav`` is None until the first rend
 """
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import Any, cast
 
 import streamlit as st
 
+from aegis.application.analyst import InvestigationAgent
+from aegis.application.analyst.llm import ChatModel
 from aegis.application.copilot import answer_question
 from aegis.application.frame_insights import FrameInsights
 from aegis.application.incident_review import IncidentReviewService
@@ -24,6 +27,8 @@ from aegis.application.video import IngestOutcome
 from aegis.bootstrap.container import (
     IncidentReviews,
     VideoIntelligence,
+    build_analyst,
+    build_chat_model,
     build_demo_pipeline,
     build_frame_insights,
     build_incident_reviews,
@@ -31,11 +36,14 @@ from aegis.bootstrap.container import (
     demo_observations,
 )
 from aegis.core.config import Settings
-from aegis.core.exceptions import AegisError
+from aegis.core.exceptions import AegisError, LLMUnavailableError
+from aegis.domain.llm import ModelStatus
 from aegis.domain.security_rules.entities import DEFAULT, RuleConfig
 from aegis.interfaces.dashboard.constants import PAGES, VIEW_TITLE
 
 ss = st.session_state
+
+LLM_STATUS_TTL_SECONDS = 60       # the model status is re-probed at most once a minute per session
 
 # Earlier page names -> current workspace titles (old browser sessions).
 _RENAMED = {"Ask the brain": "AI copilot"}
@@ -170,6 +178,37 @@ def review_store() -> IncidentReviews:
 
 def reviews() -> IncidentReviewService:
     return review_store().service
+
+
+# ---------------------------------------------------------------- AI analyst (language model)
+def chat_model() -> ChatModel:
+    """The configured language model (a test may put a scripted fake in ``ss.chat_model``).
+
+    Raises ``LLMUnavailableError`` when the analyst is disabled (``AEGIS_LLM_PROVIDER=none``).
+    """
+    override = ss.get("chat_model")
+    if override is not None:
+        return cast(ChatModel, override)
+    return build_chat_model(settings())
+
+
+def llm_status(refresh: bool = False) -> ModelStatus:
+    """What is known about the model now: probed, cached for ``LLM_STATUS_TTL_SECONDS``."""
+    cached = ss.get("_llm_status")
+    if not refresh and cached is not None and time.monotonic() - cached[0] < LLM_STATUS_TTL_SECONDS:
+        return cast(ModelStatus, cached[1])
+    s = settings()
+    try:
+        status = chat_model().status()
+    except LLMUnavailableError as exc:
+        status = ModelStatus(provider=s.llm_provider, model=s.llm_model, endpoint="", configured=False,
+                             reachable=False, model_available=False, supports_tools=False, detail=str(exc))
+    ss._llm_status = (time.monotonic(), status)
+    return status
+
+
+def analyst() -> InvestigationAgent:
+    return build_analyst(video_store(), chat_model())
 
 
 def load_demo_mission() -> None:

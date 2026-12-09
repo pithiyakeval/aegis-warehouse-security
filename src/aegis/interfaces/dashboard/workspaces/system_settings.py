@@ -22,8 +22,8 @@ from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.health import (
     ALERT_DELIVERY,
     DRONE_LINK,
-    LLM,
     VISION,
+    llm_component,
     mission_store_status,
     review_store_status,
     storage_label,
@@ -43,7 +43,14 @@ ENV_NAME = {"environment": "AEGIS_ENV", "log_level": "AEGIS_LOG_LEVEL", "databas
             "incident_close_after_minutes": "AEGIS_INCIDENT_CLOSE_AFTER_MINUTES",
             "hazard_close_after_minutes": "AEGIS_HAZARD_CLOSE_AFTER_MINUTES",
             "telemetry_tolerance_seconds": "AEGIS_TELEMETRY_TOLERANCE_SECONDS",
-            "api_host": "AEGIS_API_HOST", "api_port": "AEGIS_API_PORT", "api_cors_origins": "AEGIS_API_CORS_ORIGINS"}
+            "api_host": "AEGIS_API_HOST", "api_port": "AEGIS_API_PORT", "api_cors_origins": "AEGIS_API_CORS_ORIGINS",
+            "llm_provider": "AEGIS_LLM_PROVIDER", "ollama_base_url": "AEGIS_OLLAMA_BASE_URL",
+            "ollama_model": "AEGIS_OLLAMA_MODEL", "ollama_api_key": "AEGIS_OLLAMA_API_KEY",
+            "groq_api_key": "GROQ_API_KEY", "groq_model": "AEGIS_GROQ_MODEL", "groq_base_url": "AEGIS_GROQ_BASE_URL",
+            "gemini_api_key": "GEMINI_API_KEY", "gemini_model": "AEGIS_GEMINI_MODEL",
+            "llm_fallback": "AEGIS_LLM_FALLBACK",
+            "llm_timeout_seconds": "AEGIS_LLM_TIMEOUT_SECONDS", "llm_max_tokens": "AEGIS_LLM_MAX_TOKENS",
+            "llm_temperature": "AEGIS_LLM_TEMPERATURE", "llm_context_tokens": "AEGIS_LLM_CONTEXT_TOKENS"}
 
 
 def _version(package: str) -> str:
@@ -58,8 +65,11 @@ def configuration_rows(current: Settings) -> pd.DataFrame:
     rows = []
     for f in fields(Settings):
         value = getattr(current, f.name)
-        rows.append({"Setting": f.name, "Environment variable": ENV_NAME.get(f.name, "—"),
-                     "Value": ", ".join(map(str, value)) if isinstance(value, tuple | list) else str(value),
+        if not f.repr:                                   # secrets: show only whether they are set
+            shown = "set (hidden)" if value else "not set"
+        else:
+            shown = ", ".join(map(str, value)) if isinstance(value, tuple | list) else str(value)
+        rows.append({"Setting": f.name, "Environment variable": ENV_NAME.get(f.name, "—"), "Value": shown,
                      "Source": "default" if value == getattr(defaults, f.name) else "environment"})
     return pd.DataFrame(rows)
 
@@ -99,8 +109,8 @@ def render(ctx: DashboardContext) -> None:
                f"{storage_label(reviews_store.database_path, reviews_store.is_persistent)} · observations, "
                "rule hits and incidents of the scripted day are always held in memory for this session.")
 
-    section("Integrations", "Declared facts about this build; none of these is probed because none exists")
-    for col, tile in zip(st.columns(4), (DRONE_LINK, VISION, LLM, ALERT_DELIVERY), strict=True):
+    section("Integrations", "Drone, vision and alert delivery are declared facts (none exists); the LLM is probed")
+    for col, tile in zip(st.columns(4), (DRONE_LINK, VISION, llm_component(), ALERT_DELIVERY), strict=True):
         with col:
             status_tile(tile)
 

@@ -6,20 +6,30 @@ are no hidden global singletons.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
+from aegis.application.analyst.agent import InvestigationAgent
+from aegis.application.analyst.llm import ChatModel
+from aegis.application.analyst.tools import AnalystTools
+from aegis.application.evidence import EvidenceService
 from aegis.application.frame_insights import FrameInsights
 from aegis.application.incident_review import IncidentReviewService
 from aegis.application.ingestion import SecurityPipeline
+from aegis.application.mission_analysis import AnalysisSettings, MissionAnalysis
 from aegis.application.ports import ObservationReader, ObservationRepository
 from aegis.application.video import ImportReport, MissionIngestion
 from aegis.application.video_queries import MissionQueries
 from aegis.core.config import IN_MEMORY_DATABASE, Settings
+from aegis.core.exceptions import LLMUnavailableError
+from aegis.domain.evidence import EvidenceKind
 from aegis.domain.incidents.correlation import IncidentManager
 from aegis.domain.observations import Observation
 from aegis.domain.security_rules.entities import DEFAULT, RuleConfig
 from aegis.domain.video import MissionRecording
+from aegis.infrastructure.database.sqlite.analysis_repository import SQLiteMissionAnalysisRepository
 from aegis.infrastructure.database.sqlite.database import SQLiteDatabase
+from aegis.infrastructure.database.sqlite.evidence_repository import SQLiteEvidenceRepository
 from aegis.infrastructure.database.sqlite.incident_review_repository import SQLiteIncidentReviewRepository
 from aegis.infrastructure.database.sqlite.observation_repository import SQLiteObservationRepository
 from aegis.infrastructure.database.sqlite.schema import LATEST_VERSION
@@ -29,14 +39,36 @@ from aegis.infrastructure.database.sqlite.video_repositories import (
     SQLiteTelemetryRepository,
     SQLiteVideoFrameRepository,
 )
+from aegis.infrastructure.llm.gemini import GeminiChatModel
+from aegis.infrastructure.llm.groq import MAX_RATE_LIMIT_WAIT_SECONDS, GroqChatModel
+from aegis.infrastructure.llm.ollama import OllamaChatModel
+from aegis.infrastructure.llm.router import FallbackChatModel, Provider
 from aegis.infrastructure.perception.keyword_reader import read_camera_text, read_observation
 from aegis.infrastructure.simulation.demo_mission import DEMO_MISSION_ID, demo_recording
 from aegis.infrastructure.simulation.demo_scenario import build_day_story
+from aegis.infrastructure.simulation.scripted_mission import SCRIPTED_MISSION_ID, scripted_mission_recording
 
-__all__ = ["DEMO_MISSION_ID", "LATEST_SCHEMA_VERSION", "IncidentReviews", "VideoIntelligence",
-           "build_demo_pipeline", "build_frame_insights", "build_incident_reviews",
-           "build_observation_repository", "build_pipeline", "build_video_intelligence",
-           "demo_mission_recording", "demo_observations", "schema_version_of"]
+__all__ = [
+    "DEMO_MISSION_ID",
+    "LATEST_SCHEMA_VERSION",
+    "SCRIPTED_MISSION_ID",
+    "IncidentReviews",
+    "VideoIntelligence",
+    "build_analyst",
+    "build_analyst_tools",
+    "build_chat_model",
+    "build_demo_pipeline",
+    "build_evidence_service",
+    "build_frame_insights",
+    "build_incident_reviews",
+    "build_mission_analysis",
+    "build_observation_repository",
+    "build_pipeline",
+    "build_video_intelligence",
+    "demo_mission_recording",
+    "demo_observations",
+    "schema_version_of",
+]
 
 LATEST_SCHEMA_VERSION = LATEST_VERSION
 
@@ -96,6 +128,12 @@ class VideoIntelligence:
     def load_demo_mission(self) -> ImportReport:
         """Import the SIMULATED demo mission. Repeatable: a second load writes nothing new."""
         return self.ingestion.import_recording(demo_mission_recording(), self.settings.telemetry_tolerance)
+
+    def load_scripted_mission(self) -> ImportReport:
+        """Import the scripted day as an explicit SIMULATED mission (D5). Repeatable: a
+        second load writes nothing new. The session replay in the dashboard is unchanged."""
+        return self.ingestion.import_recording(scripted_mission_recording(),
+                                               self.settings.telemetry_tolerance)
 
     def remove_demo_mission(self) -> bool:
         """Delete only the simulated demo mission (real missions are protected)."""
@@ -161,4 +199,108 @@ def build_incident_reviews(settings: Settings | None = None,
     settings = settings or Settings()
     path = database_path or settings.database_path
     db = SQLiteDatabase(path)
-    return IncidentReviews(IncidentReviewService(SQLiteIncidentReviewRepository(db)), path, db)
+    return IncidentReviews(IncidentReviewService(SQLiteIncidentReviewRepository(db),
+                                                 incident_exists=_stored_incident_check(db)), path, db)
+
+
+def _stored_incident_check(db: SQLiteDatabase) -> Callable[[str], bool]:
+    """Review writes by mission-incident ID need a stored incident (session keys are unaffected)."""
+    evidence = SQLiteEvidenceRepository(db)
+    return lambda reference: evidence.exists(EvidenceKind.INCIDENT, reference)
+
+
+# ---------------------------------------------------------------- evidence read side
+def build_evidence_service(video: VideoIntelligence) -> EvidenceService:
+    """The read-only evidence service over the same connection as a mission store.
+
+    The API uses it now; the dashboard (after separate approval) and agent tools
+    (Phase 3) use the same service, so every reader sees the same evidence.
+    """
+    db = video._database
+    return EvidenceService(SQLiteMissionRepository(db), SQLiteVideoFrameRepository(db),
+                           SQLiteTelemetryRepository(db), SQLiteCorrelationRepository(db),
+                           SQLiteEvidenceRepository(db), SQLiteIncidentReviewRepository(db))
+
+
+# ---------------------------------------------------------------- mission security analysis
+def _scratch_sighting_memory(visit_gap_minutes: int) -> ObservationRepository:
+    """A new, empty, in-memory event memory for one analysis run (never the configured file)."""
+    return SQLiteObservationRepository(IN_MEMORY_DATABASE, visit_gap_minutes=visit_gap_minutes)
+
+
+def build_mission_analysis(video: VideoIntelligence, rule_config: RuleConfig = DEFAULT) -> MissionAnalysis:
+    """Mission security analysis over the same connection as a mission store.
+
+    Detections come from the keyword reader; incident and memory settings from the
+    store's settings. All of them are part of the stored configuration fingerprint.
+    """
+    s = video.settings
+    db = video._database
+    return MissionAnalysis(
+        SQLiteMissionRepository(db), SQLiteVideoFrameRepository(db), SQLiteTelemetryRepository(db),
+        SQLiteCorrelationRepository(db),
+        SQLiteMissionAnalysisRepository(db), read_camera_text, _scratch_sighting_memory,
+        AnalysisSettings(rule_config=rule_config, reader="keyword",
+                         close_after_minutes=s.incident_close_after_minutes,
+                         hazard_close_after_minutes=s.hazard_close_after_minutes,
+                         visit_gap_minutes=s.visit_gap_minutes))
+
+
+# ---------------------------------------------------------------- LLM security analyst
+def build_chat_model(settings: Settings | None = None) -> ChatModel:
+    """The configured chat model. LLMUnavailableError when the analyst is disabled.
+
+    ``AEGIS_LLM_PROVIDER``: ``ollama`` (default) = Ollama's native chat API, a local Ollama for
+    development or any remotely reachable Ollama-compatible endpoint (AEGIS_OLLAMA_BASE_URL,
+    optional AEGIS_OLLAMA_API_KEY); ``groq`` = Groq's hosted chat completions API (GROQ_API_KEY,
+    AEGIS_GROQ_MODEL, AEGIS_GROQ_BASE_URL); ``gemini`` = Google's Gemini API (GEMINI_API_KEY,
+    AEGIS_GEMINI_MODEL); ``none`` = disabled. For ``groq`` and ``gemini`` the other cloud provider
+    named by AEGIS_LLM_FALLBACK (default ``gemini``) takes over automatically on a rate limit,
+    quota or outage (``FallbackChatModel``); AEGIS_LLM_FALLBACK=none gives the single adapter.
+    A missing key is reported by ``status()`` and by each ``chat()`` call, not here.
+    """
+    s = settings or Settings.from_env()
+    if s.llm_provider == "none":
+        raise LLMUnavailableError("The AI analyst is disabled (AEGIS_LLM_PROVIDER=none).")
+    if s.llm_provider in CLOUD_PROVIDERS:
+        fallback = s.llm_fallback if s.llm_fallback not in ("none", s.llm_provider) else None
+        if fallback is None:
+            return _cloud_provider(s, s.llm_provider, in_chain=False).model
+        chain = [_cloud_provider(s, name, in_chain=True) for name in (s.llm_provider, fallback)]
+        return FallbackChatModel(chain)
+    return OllamaChatModel(s.ollama_base_url, s.ollama_model, timeout_seconds=s.llm_timeout_seconds,
+                           max_tokens=s.llm_max_tokens, temperature=s.llm_temperature,
+                           context_tokens=s.llm_context_tokens, api_key=s.ollama_api_key)
+
+
+CLOUD_PROVIDERS = ("groq", "gemini")
+
+
+def _cloud_provider(s: Settings, name: str, *, in_chain: bool) -> Provider:
+    if name == "groq":
+        # In a chain with a usable fallback, a rate limit switches provider at once instead of waiting.
+        wait = 0.0 if in_chain and s.gemini_api_key else MAX_RATE_LIMIT_WAIT_SECONDS
+        groq = GroqChatModel(s.groq_api_key, s.groq_model, base_url=s.groq_base_url,
+                             timeout_seconds=s.llm_timeout_seconds, max_tokens=s.llm_max_tokens,
+                             temperature=s.llm_temperature, rate_limit_wait_seconds=wait)
+        return Provider("groq", "Groq", groq, groq.configured, "GROQ_API_KEY")
+    gemini = GeminiChatModel(s.gemini_api_key, s.gemini_model, timeout_seconds=s.llm_timeout_seconds,
+                             max_tokens=s.llm_max_tokens, temperature=s.llm_temperature)
+    return Provider("gemini", "Gemini", gemini, gemini.configured, "GEMINI_API_KEY")
+
+
+def build_analyst_tools(video: VideoIntelligence) -> AnalystTools:
+    """The nine read-only evidence tools over the store's application services."""
+    return AnalystTools(video.queries, build_evidence_service(video))
+
+
+def build_analyst(video: VideoIntelligence, model: ChatModel | None = None) -> InvestigationAgent:
+    """The bounded investigation agent over a mission store and the configured (or given) model.
+
+    With a provider chain (e.g. Groq then Gemini), the fallback provider is also the agent's
+    finalizer: it may write the final answer from the already retrieved evidence when the
+    primary cannot generate the structured answer even on a simpler retry. It never runs tools.
+    """
+    chat = model or build_chat_model(video.settings)
+    finalizer = chat.fallback_model if isinstance(chat, FallbackChatModel) else None
+    return InvestigationAgent(chat, build_analyst_tools(video), finalizer=finalizer)

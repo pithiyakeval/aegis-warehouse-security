@@ -4,8 +4,8 @@ Run:  aegis-api
  or:  uvicorn aegis.interfaces.api.app:app --host 127.0.0.1 --port 8000
 
 The API exposes the existing application services (``MissionIngestion``,
-``MissionQueries``) built by ``bootstrap.build_video_intelligence``. It holds no
-business rules. The database is ``AEGIS_DATABASE_PATH``, the same file the
+``MissionQueries``, ``EvidenceService``, ``MissionAnalysis``) built by ``bootstrap``.
+It holds no business rules. The database is ``AEGIS_DATABASE_PATH``, the same file the
 dashboard uses. The API is NOT authenticated; keep it on localhost.
 """
 from __future__ import annotations
@@ -22,8 +22,18 @@ from aegis.bootstrap.container import build_video_intelligence
 from aegis.core.config import Settings
 from aegis.core.exceptions import ConfigurationError
 from aegis.core.logging import configure_logging
+from aegis.interfaces.api.dependencies import is_loopback
 from aegis.interfaces.api.errors import REQUEST_ID_HEADER, register_error_handlers
-from aegis.interfaces.api.routers import frames, health, missions, telemetry
+from aegis.interfaces.api.routers import (
+    analysis,
+    analyst,
+    evidence,
+    frames,
+    health,
+    incidents,
+    missions,
+    telemetry,
+)
 from aegis.interfaces.api.routers.health import API_VERSION
 
 log = logging.getLogger(__name__)
@@ -51,7 +61,22 @@ return `{"items": [...], "pagination": {"page", "page_size", "total_items", "tot
 (e.g. `MISSION_NOT_FOUND`, `INVALID_STATE_TRANSITION`, `VALIDATION_ERROR`). Every response
 carries an `X-Request-ID` header.
 
-**Security.** There is no authentication. Run on localhost only.
+**Security analysis and evidence.** A finished, correlated mission can be analysed by the
+deterministic pipeline (keyword reader over the frame TEXT, security rules, incident
+correlation); no language model and no computer vision are involved. Stored results are read
+as incidents, dossiers, frame evidence, a derived event timeline and an evidence-ID resolver.
+Every record has a stable evidence ID and every response states its provenance and limitations.
+
+**Security.** There is no authentication. Run on localhost only. The one evidence write,
+`POST /missions/{mission_id}/analysis`, exists only when the API is bound to a loopback
+address and refuses clients that are not on this machine (`LOCALHOST_ONLY`). The AI analyst
+routes follow the same rule.
+
+**AI analyst.** `POST /missions/{mission_id}/analyst/questions` sends the question to the
+configured language model (Ollama or Groq, native tool calling). The model chooses read-only evidence
+tools; AEGIS executes them through the same services as this API, then validates every
+evidence ID the model cites. The model never reads the database directly. When the model is
+unavailable the answer is `503 LLM_UNAVAILABLE`; nothing is faked.
 """
 
 TAGS = [
@@ -61,6 +86,15 @@ TAGS = [
                                         "(aborted before it started)."},
     {"name": "Video Frames", "description": "Stored frames of a mission: list, filter, text search, lookup."},
     {"name": "Telemetry", "description": "Telemetry records, the mission timeline and correlation results."},
+    {"name": "Analysis", "description": "The stored deterministic security analysis of a mission, and "
+                                        "(localhost only) running it."},
+    {"name": "Incidents", "description": "Stored mission incidents: list, evidence dossier and read-only "
+                                         "human review."},
+    {"name": "Evidence", "description": "Derived event timeline, frame evidence and the evidence-ID "
+                                        "resolver."},
+    {"name": "AI Analyst", "description": "(Localhost only) A language model that investigates a mission "
+                                          "by calling read-only evidence tools and answers with validated "
+                                          "evidence citations."},
 ]
 
 
@@ -119,8 +153,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return response
 
     register_error_handlers(app)
-    for router in (health.router, missions.router, frames.router, telemetry.router):
+    for router in (health.router, missions.router, frames.router, telemetry.router, analysis.router,
+                   incidents.router, evidence.router):
         app.include_router(router, prefix=API_PREFIX)
+    # D8: the unauthenticated analysis write exists only on a loopback-bound API.
+    if is_loopback(settings.api_host):
+        app.include_router(analysis.write_router, prefix=API_PREFIX)
+        app.include_router(analyst.router, prefix=API_PREFIX)        # spends LLM compute: never public
+    else:
+        log.warning("AEGIS_API_HOST is not a loopback address: the analysis write and AI analyst "
+                    "endpoints are disabled")
     return app
 
 

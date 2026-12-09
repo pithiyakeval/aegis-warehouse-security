@@ -7,13 +7,17 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 from aegis.core.exceptions import ConfigurationError
 
 IN_MEMORY_DATABASE = ":memory:"
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+LLM_PROVIDERS = ("ollama", "groq", "gemini", "none")
+LLM_FALLBACKS = ("gemini", "groq", "none")
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,29 @@ class Settings:
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     api_cors_origins: tuple[str, ...] = ()
+    # LLM analyst agent. "ollama" = an Ollama-compatible /api/chat endpoint (local by default;
+    # a remotely reachable one for cloud deployments); "groq" = Groq's hosted OpenAI-compatible
+    # chat completions API (GPT-OSS); "gemini" = Google's Gemini API; "none" = the analyst is
+    # disabled. For "groq" and "gemini", llm_fallback names the cloud provider used automatically
+    # when the selected one is rate limited, out of quota or temporarily down ("none": no fallback).
+    llm_provider: str = "ollama"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "ministral-3:3b"
+    # Optional bearer token for a remote Ollama-compatible endpoint. Never logged or shown.
+    ollama_api_key: str | None = field(default=None, repr=False)
+    # Groq (AEGIS_LLM_PROVIDER=groq). The key comes from GROQ_API_KEY; never logged or shown.
+    groq_api_key: str | None = field(default=None, repr=False)
+    groq_model: str = "openai/gpt-oss-20b"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    # Gemini (AEGIS_LLM_PROVIDER=gemini, or the fallback). The key comes from GEMINI_API_KEY.
+    gemini_api_key: str | None = field(default=None, repr=False)
+    gemini_model: str = "gemini-3.8-flash"
+    llm_fallback: str = "gemini"
+    # Shared by every provider.
+    llm_timeout_seconds: int = 90
+    llm_max_tokens: int = 1200
+    llm_temperature: float = 0.2
+    llm_context_tokens: int = 16384
 
     @property
     def telemetry_tolerance(self) -> timedelta:
@@ -40,6 +67,12 @@ class Settings:
     @property
     def is_persistent(self) -> bool:
         return self.database_path != IN_MEMORY_DATABASE
+
+    @property
+    def llm_model(self) -> str:
+        """The model name of the selected provider (for status displays)."""
+        models = {"groq": self.groq_model, "gemini": self.gemini_model}
+        return models.get(self.llm_provider, self.ollama_model)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -67,7 +100,56 @@ class Settings:
             api_host=env.get("AEGIS_API_HOST", defaults.api_host).strip() or defaults.api_host,
             api_port=_port(env, "AEGIS_API_PORT", defaults.api_port),
             api_cors_origins=_origins(env.get("AEGIS_API_CORS_ORIGINS", "")),
+            llm_provider=_choice(env, "AEGIS_LLM_PROVIDER", defaults.llm_provider, LLM_PROVIDERS),
+            ollama_base_url=_url(env, "AEGIS_OLLAMA_BASE_URL", defaults.ollama_base_url),
+            ollama_model=(env.get("AEGIS_OLLAMA_MODEL") or "").strip() or defaults.ollama_model,
+            ollama_api_key=(env.get("AEGIS_OLLAMA_API_KEY") or "").strip() or None,
+            groq_api_key=(env.get("GROQ_API_KEY") or "").strip() or None,
+            groq_model=(env.get("AEGIS_GROQ_MODEL") or "").strip() or defaults.groq_model,
+            groq_base_url=_secure_url(env, "AEGIS_GROQ_BASE_URL", defaults.groq_base_url),
+            gemini_api_key=(env.get("GEMINI_API_KEY") or "").strip() or None,
+            gemini_model=(env.get("AEGIS_GEMINI_MODEL") or "").strip() or defaults.gemini_model,
+            llm_fallback=_choice(env, "AEGIS_LLM_FALLBACK", defaults.llm_fallback, LLM_FALLBACKS),
+            llm_timeout_seconds=_positive_int(env, "AEGIS_LLM_TIMEOUT_SECONDS", defaults.llm_timeout_seconds),
+            llm_max_tokens=_positive_int(env, "AEGIS_LLM_MAX_TOKENS", defaults.llm_max_tokens),
+            llm_temperature=_temperature(env, "AEGIS_LLM_TEMPERATURE", defaults.llm_temperature),
+            llm_context_tokens=_positive_int(env, "AEGIS_LLM_CONTEXT_TOKENS", defaults.llm_context_tokens),
         )
+
+
+def _choice(env: Mapping[str, str], name: str, default: str, allowed: tuple[str, ...]) -> str:
+    value = (env.get(name) or default).strip().lower()
+    if value not in allowed:
+        raise ConfigurationError(f"{name} must be one of {', '.join(allowed)}, got {value!r}")
+    return value
+
+
+def _url(env: Mapping[str, str], name: str, default: str) -> str:
+    value = (env.get(name) or default).strip().rstrip("/")
+    if not value.startswith(("http://", "https://")):
+        raise ConfigurationError(f"{name} must start with http:// or https://, got {value!r}")
+    return value
+
+
+def _secure_url(env: Mapping[str, str], name: str, default: str) -> str:
+    """A URL that will carry an API key: https, except to this machine (a local test server)."""
+    value = _url(env, name, default)
+    if value.startswith("http://") and urlsplit(value).hostname not in _LOOPBACK_HOSTS:
+        raise ConfigurationError(f"{name} must use https:// (it carries an API key), got {value!r}")
+    return value
+
+
+def _temperature(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ConfigurationError(f"{name} must be a number, got {raw!r}") from None
+    if not 0.0 <= value <= 2.0:
+        raise ConfigurationError(f"{name} must be between 0 and 2, got {value}")
+    return value
 
 
 def _port(env: Mapping[str, str], name: str, default: int) -> int:

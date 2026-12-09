@@ -13,7 +13,7 @@ from aegis.core.config import Settings
 from aegis.interfaces.api.app import create_app
 
 COLLECTION = Path(__file__).resolve().parents[2] / "docs" / "postman" / "AEGIS_API.postman_collection.json"
-TAGS = {"Health", "Missions", "Video Frames", "Telemetry"}
+TAGS = {"Health", "Missions", "Video Frames", "Telemetry", "Analysis", "Incidents", "Evidence", "AI Analyst"}
 
 # The documented endpoint table (docs/API.md). Changing the API means changing this on purpose.
 ENDPOINTS = {
@@ -30,6 +30,18 @@ ENDPOINTS = {
     ("GET", "/api/v1/missions/{mission_id}/timeline"),
     ("GET", "/api/v1/missions/{mission_id}/correlations"),
     ("POST", "/api/v1/missions/{mission_id}/correlate"),
+    # Phase 1.7: stored analysis and evidence (the POST exists only on a loopback-bound API)
+    ("GET", "/api/v1/missions/{mission_id}/analysis"),
+    ("POST", "/api/v1/missions/{mission_id}/analysis"),
+    ("GET", "/api/v1/missions/{mission_id}/incidents"),
+    ("GET", "/api/v1/incidents/{incident_id}"),
+    ("GET", "/api/v1/incidents/{incident_id}/review"),
+    ("GET", "/api/v1/missions/{mission_id}/events"),
+    ("GET", "/api/v1/frames/{frame_id}/evidence"),
+    ("GET", "/api/v1/evidence/{evidence_id}"),
+    # The AI analyst (both routes exist only on a loopback-bound API)
+    ("GET", "/api/v1/analyst/status"),
+    ("POST", "/api/v1/missions/{mission_id}/analyst/questions"),
 }
 
 

@@ -54,8 +54,8 @@ class EventRecord:
     notifications: int
     incident_ids: tuple[int, ...]
     kind: EventKind
-    battery_pct: int
-    altitude_m: float
+    battery_pct: int | float | None     # as ParsedObservation; always set for typed observations
+    altitude_m: float | None
 
     @property
     def observation_id(self) -> str:

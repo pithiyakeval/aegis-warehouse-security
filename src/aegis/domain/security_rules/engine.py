@@ -124,11 +124,17 @@ def rule7_repeat_vehicle(s: Sighting, cfg: RuleConfig) -> RuleHit | None:
 # --------------------------------------------------------------------------
 
 def rule6_battery_low(p: ParsedObservation, cfg: RuleConfig) -> RuleHit | None:
-    if p.battery_pct >= cfg.battery_low_pct:
+    # No battery reading: the rule cannot be evaluated. That is NOT a "battery OK"
+    # result; callers that can lack the reading (mission analysis) record rule 6 as
+    # unavailable for the frame (see RULES_NEEDING_BATTERY).
+    if p.battery_pct is None or p.battery_pct >= cfg.battery_low_pct:
         return None
+    # Keep the source precision, but show a whole number the same whether it was
+    # reported as 15 or stored as 15.0 (telemetry is stored as REAL).
+    pct = int(p.battery_pct) if float(p.battery_pct).is_integer() else p.battery_pct
     return RuleHit(6, "Drone battery low", Level.MEDIUM,
-                   f"Drone battery low ({p.battery_pct}%), {_hhmm(p.timestamp)}",
-                   f"Battery is {p.battery_pct}%, below the {cfg.battery_low_pct}% limit.",
+                   f"Drone battery low ({pct}%), {_hhmm(p.timestamp)}",
+                   f"Battery is {pct}%, below the {cfg.battery_low_pct}% limit.",
                    "Return the drone to the dock to charge now.",
                    p.timestamp, p.location, "drone_battery")
 
@@ -139,6 +145,10 @@ SIGHTING_RULES: list[SightingRule] = [
     rule5_animal_in_grain_storage, rule7_repeat_vehicle,
 ]
 FRAME_RULES: list[FrameRule] = [rule6_battery_low]
+
+# Rules that need the drone's battery reading. A frame without one cannot be
+# evaluated by these rules (checked against the rule functions by tests).
+RULES_NEEDING_BATTERY: frozenset[int] = frozenset({6})
 
 
 @dataclass(frozen=True)
@@ -175,10 +185,11 @@ def evaluate(parsed: ParsedObservation, sightings: list[Sighting],
         hit = frame_rule(parsed, cfg)
         if hit:
             hits.append(hit)
-    for s in sightings:
+    for index, s in enumerate(sightings):
         for rule in SIGHTING_RULES:
             hit = rule(s, cfg)
             if hit:
+                hit.sighting_index = index
                 hits.append(hit)
     if frame_id is not None:
         for h in hits:

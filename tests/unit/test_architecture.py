@@ -13,7 +13,7 @@ import pytest
 SRC = Path(__file__).resolve().parents[2] / "src" / "aegis"
 
 FRAMEWORKS = {"streamlit", "fastapi", "sqlite3", "sqlalchemy", "psycopg", "pandas", "altair",
-              "anthropic", "openai", "ollama", "langchain", "langgraph"}
+              "anthropic", "openai", "ollama", "langchain", "langgraph", "google"}
 
 # layer -> (forbidden aegis layers, forbidden third-party/stdlib modules)
 RULES = {

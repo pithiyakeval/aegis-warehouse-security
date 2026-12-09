@@ -1,7 +1,7 @@
 """Security-rule vocabulary: severity levels, tunable thresholds and rule hits."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import IntEnum
 
@@ -41,3 +41,7 @@ class RuleHit:
     location: str
     incident_key: str           # "what thing, where" - used to group into incidents
     frame_id: int | None = None   # evidence: the memory frame that triggered it
+    # Which of the frame's sightings (0-based, same order as the frame's detections)
+    # triggered a sighting rule; None for frame rules (rule 6). Stamped by `evaluate`.
+    # Provenance only: excluded from equality so a hit means the same as before.
+    sighting_index: int | None = field(default=None, compare=False)

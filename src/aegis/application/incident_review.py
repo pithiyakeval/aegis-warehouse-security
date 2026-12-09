@@ -4,16 +4,24 @@ Every action is validated, then written together with its audit event in one
 transaction. Nothing here is automatic: rules, the copilot and any future LLM
 never call these methods. The actor name is self-declared (AEGIS has no user
 accounts yet) and is recorded as given.
+
+A review is keyed by its incident reference: a dashboard-session key, or the ID of
+a stored mission incident (``<mission>-I<nnn>``). When an incident-ID check is
+wired in, a reference shaped like a mission incident ID must name a stored
+incident before it can be reviewed, so no review is written for an incident that
+does not exist. Session keys are not affected.
 """
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from pydantic import ValidationError
 
 from aegis.application.ports import IncidentReviewRepository
-from aegis.core.exceptions import InvalidInputError
+from aegis.core.exceptions import EvidenceNotFoundError, InvalidInputError
+from aegis.domain.evidence import EvidenceKind, candidate_refs
 from aegis.domain.incidents.review import (
     MAX_NAME_CHARS,
     MAX_NOTE_CHARS,
@@ -46,8 +54,19 @@ class ReviewRecord:
 
 
 class IncidentReviewService:
-    def __init__(self, repository: IncidentReviewRepository) -> None:
+    def __init__(self, repository: IncidentReviewRepository,
+                 incident_exists: Callable[[str], bool] | None = None) -> None:
         self._repo = repository
+        self._incident_exists = incident_exists
+
+    def _require_known(self, reference: str) -> None:
+        """Refuse a review write for a mission-incident ID that is not stored."""
+        if self._incident_exists is None:
+            return
+        incident_shaped = any(r.kind is EvidenceKind.INCIDENT for r in candidate_refs(reference))
+        if incident_shaped and not self._incident_exists(reference):
+            raise EvidenceNotFoundError(f"Incident {reference} does not exist; only stored incidents can be "
+                                        "reviewed. Nothing was written.")
 
     def review_of(self, reference: str) -> IncidentReview:
         """The stored review, or a NEW (never reviewed) one."""
@@ -60,6 +79,7 @@ class IncidentReviewService:
     def change_status(self, reference: str, target: ReviewStatus, actor: str,
                       reason: str = "") -> IncidentReview:
         actor = _clean(actor, "Operator name", MAX_NAME_CHARS)
+        self._require_known(reference)
         current = self.review_of(reference)
         check_review_transition(reference, current.status, target)
         detail = f"{current.status.value} → {target.value}"
@@ -75,6 +95,7 @@ class IncidentReviewService:
     def assign(self, reference: str, assignee: str, actor: str) -> IncidentReview:
         actor = _clean(actor, "Operator name", MAX_NAME_CHARS)
         assignee = _clean(assignee, "Assignee", MAX_NAME_CHARS)
+        self._require_known(reference)
         current = self.review_of(reference)
         if current.assignee == assignee:
             raise InvalidInputError(f"The incident is already assigned to {assignee}.")
@@ -87,6 +108,7 @@ class IncidentReviewService:
     def add_note(self, reference: str, text: str, author: str) -> ReviewNote:
         author = _clean(author, "Operator name", MAX_NAME_CHARS)
         body = _clean(text, "Note", MAX_NOTE_CHARS)
+        self._require_known(reference)
         now = self._repo.now()
         try:
             note = ReviewNote(incident_reference=reference, author=author, text=body, created_at=now)

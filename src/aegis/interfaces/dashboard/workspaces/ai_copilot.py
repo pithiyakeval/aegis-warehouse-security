@@ -18,8 +18,9 @@ from aegis.interfaces.dashboard.state import run_question, ss
 
 def render(ctx: DashboardContext) -> None:
     notice("Answers come from <b>deterministic keyword retrieval</b> over the current session's observations and "
-           "incidents and the stored missions. <b>No language model is configured</b>: nothing is generated "
-           "beyond the records cited below.", kind="warn", label="NOT CONFIGURED")
+           "incidents and the stored missions. <b>This copilot uses no language model</b>: nothing is generated "
+           "beyond the records cited below. For a language-model investigation of a stored mission, use the "
+           "<b>AI analyst</b>.", kind="warn", label="DETERMINISTIC")
     section("Ask a question", "Pick an example or type your own")
     for start in range(0, len(QUESTION_CHIPS), 4):
         row = list(enumerate(QUESTION_CHIPS))[start:start + 4]

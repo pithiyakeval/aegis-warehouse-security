@@ -103,7 +103,7 @@ class IncidentManager:
     @staticmethod
     def _note(kind: str, inc: Incident, now: datetime, hit: RuleHit) -> Notification:
         return Notification(kind, inc.id, now, inc.level,
-                            hit.title, hit.reason, hit.recommendation, hit.frame_id)
+                            hit.title, hit.reason, hit.recommendation, hit.frame_id, trigger=hit)
 
     # ------------------------------------------------------------------
     def open_incidents(self) -> list[Incident]:

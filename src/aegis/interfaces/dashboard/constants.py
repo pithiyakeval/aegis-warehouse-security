@@ -35,6 +35,8 @@ NAVIGATION: dict[str, tuple[Workspace, ...]] = {
                   "Stored drone missions: frames, telemetry correlation and frame search"),
     ),
     "Intelligence": (
+        Workspace("AI analyst", ":material/psychology:", "ai-analyst",
+                  "A language model investigates a stored mission with read-only evidence tools"),
         Workspace("AI copilot", ":material/forum:", "ai-copilot",
                   "Evidence-grounded questions over observations, incidents and missions"),
         Workspace("AI agents", ":material/account_tree:", "ai-agents",

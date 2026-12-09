@@ -11,8 +11,20 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from aegis.core.pagination import DEFAULT_PAGE_SIZE, Page
+from aegis.domain.evidence import AuditEntry, EventQuery, EvidenceEvent, EvidenceKind
+from aegis.domain.incidents.records import (
+    AnalysedFrame,
+    AnalysisHeader,
+    HitBasisRecord,
+    IncidentAutoStatus,
+    IncidentNotificationRecord,
+    MissionIncidentRecord,
+    MissionSecurityAnalysis,
+    RuleHitRecord,
+)
 from aegis.domain.incidents.review import AuditEvent, IncidentReview, ReviewNote, ReviewStatus
 from aegis.domain.observations import Detection, Observation, ParsedObservation
+from aegis.domain.security_rules.entities import Level
 from aegis.domain.sightings import Sighting
 from aegis.domain.telemetry import CorrelationQuality, FrameTelemetryLink, TelemetryRecord
 from aegis.domain.video import MissionStatus, VideoFrame, VideoMission
@@ -190,4 +202,75 @@ class IncidentReviewRepository(Protocol):
 
     def now(self) -> datetime:
         """The system time (UTC) the repository stamps on records."""
+        ...
+
+
+# --------------------------------------------------------------------------
+# Mission security analysis (the persisted evidence chain of a mission).
+# --------------------------------------------------------------------------
+
+class MissionAnalysisRepository(Protocol):
+    def add(self, analysis: MissionSecurityAnalysis) -> MissionSecurityAnalysis:
+        """Store the analysis and every record in it in ONE transaction.
+
+        DuplicateRecordError if the mission already has an analysis; nothing is
+        written then. Returns the analysis as stored (with ``analysed_at``).
+        """
+        ...
+
+    def get(self, mission_id: str) -> MissionSecurityAnalysis | None: ...
+
+
+# --------------------------------------------------------------------------
+# Evidence read side (Phase 1): bounded, paged reads of stored evidence and the
+# derived mission timeline. Read-only: nothing here writes.
+# --------------------------------------------------------------------------
+
+class EvidenceRepository(Protocol):
+    def exists(self, kind: EvidenceKind, evidence_id: str) -> bool:
+        """True if a PERSISTED record of this kind is stored under this ID."""
+        ...
+
+    def mission_of(self, kind: EvidenceKind, evidence_id: str) -> str | None:
+        """The mission a stored record belongs to (None if it is not stored or has none)."""
+        ...
+
+    def analysis_header(self, mission_id: str) -> AnalysisHeader | None: ...
+
+    def incidents(self, mission_id: str, *, min_level: Level | None = None,
+                  auto_status: IncidentAutoStatus | None = None,
+                  limit: int = DEFAULT_PAGE_SIZE, offset: int = 0) -> Page[MissionIncidentRecord]:
+        """Incidents of a mission in opening order."""
+        ...
+
+    def incident(self, incident_id: str) -> MissionIncidentRecord | None: ...
+
+    def hits(self, *, mission_id: str | None = None, incident_id: str | None = None,
+             frame_id: str | None = None, limit: int = DEFAULT_PAGE_SIZE,
+             offset: int = 0) -> Page[RuleHitRecord]:
+        """Hits filtered by exactly one of mission, incident (evidence order) or frame."""
+        ...
+
+    def hit(self, hit_id: str) -> RuleHitRecord | None: ...
+
+    def analysed_frames(self, frame_ids: Sequence[str]) -> dict[str, AnalysedFrame]: ...
+
+    def hit_basis(self, hit_ids: Sequence[str]) -> dict[str, tuple[HitBasisRecord, ...]]: ...
+
+    def notifications(self, *, incident_id: str | None = None,
+                      hit_ids: Sequence[str] | None = None) -> list[IncidentNotificationRecord]:
+        """Notifications of one incident, or caused by any of the given hits (exactly one filter)."""
+        ...
+
+    def notification(self, notification_id: str) -> IncidentNotificationRecord | None: ...
+
+    def incident_of_hit(self, hit_id: str) -> str | None: ...
+
+    def audit_entries(self, incident_reference: str) -> list[AuditEntry]: ...
+
+    def audit_entry(self, audit_id: str) -> AuditEntry | None: ...
+
+    def events(self, mission_id: str, query: EventQuery, limit: int = DEFAULT_PAGE_SIZE,
+               offset: int = 0) -> Page[EvidenceEvent]:
+        """The derived mission timeline in `event_sort_key` order (computed, never stored)."""
         ...
