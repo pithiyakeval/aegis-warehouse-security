@@ -63,3 +63,80 @@ def test_api_settings_are_read_from_the_environment():
 def test_invalid_api_settings_fail_loudly(env, message):
     with pytest.raises(ConfigurationError, match=message):
         Settings.from_env(env)
+
+
+def test_turso_credentials_are_loaded_as_a_pair_and_mark_storage_persistent():
+    settings = Settings.from_env({
+        "TURSO_DATABASE_URL": "libsql://example.aws-ap-south-1.turso.io",
+        "TURSO_AUTH_TOKEN": "test-token",
+    })
+    assert settings.turso_database_url == "libsql://example.aws-ap-south-1.turso.io"
+    assert settings.turso_auth_token == "test-token"
+    assert settings.is_persistent
+    assert "test-token" not in repr(settings)
+
+
+@pytest.mark.parametrize("env", [
+    {"TURSO_DATABASE_URL": "libsql://example.turso.io"},
+    {"TURSO_AUTH_TOKEN": "test-token"},
+    {"TURSO_DATABASE_URL": "https://example.turso.io", "TURSO_AUTH_TOKEN": "test-token"},
+])
+def test_invalid_turso_configuration_is_rejected(env):
+    with pytest.raises(ConfigurationError, match="TURSO_DATABASE_URL"):
+        Settings.from_env(env)
+
+
+# ---------------------------------------------------------------- database backend selection
+TURSO = {"TURSO_DATABASE_URL": "libsql://example.turso.io", "TURSO_AUTH_TOKEN": "test-token"}
+
+
+@pytest.mark.parametrize("env, backend, persistent", [
+    ({}, "sqlite", False),                                                     # nothing configured
+    ({"AEGIS_DATABASE_PATH": "aegis.db"}, "sqlite", True),
+    (TURSO, "turso", True),                                                    # unset: inferred
+    ({**TURSO, "AEGIS_DATABASE_BACKEND": "turso"}, "turso", True),
+    ({**TURSO, "AEGIS_DATABASE_BACKEND": " Turso "}, "turso", True),          # trimmed, any case
+    ({**TURSO, "AEGIS_DATABASE_BACKEND": "sqlite"}, "sqlite", False),         # explicit beats credentials
+    ({**TURSO, "AEGIS_DATABASE_BACKEND": "sqlite", "AEGIS_DATABASE_PATH": "aegis.db"}, "sqlite", True),
+    ({"AEGIS_DATABASE_BACKEND": "sqlite"}, "sqlite", False),
+])
+def test_the_database_backend_is_chosen_explicitly_or_inferred(env, backend, persistent):
+    settings = Settings.from_env(env)
+    assert settings.database_backend_name == backend
+    assert settings.uses_turso is (backend == "turso")
+    assert settings.is_persistent is persistent
+
+
+@pytest.mark.parametrize("env, message", [
+    ({"AEGIS_DATABASE_BACKEND": "turso"}, "AEGIS_DATABASE_BACKEND=turso needs"),
+    ({"AEGIS_DATABASE_BACKEND": "postgres", **TURSO}, "AEGIS_DATABASE_BACKEND must be one of sqlite, turso"),
+    ({"AEGIS_DATABASE_BACKEND": "sqlite", "TURSO_AUTH_TOKEN": "t"}, "configured together"),
+])
+def test_an_invalid_database_backend_fails_loudly(env, message):
+    with pytest.raises(ConfigurationError, match=message):
+        Settings.from_env(env)
+
+
+@pytest.mark.parametrize("url", [
+    "libsql://example.turso.io?authToken=test-token",       # the token would be shown wherever the URL is
+    "libsql://user:test-token@example.turso.io",
+    "libsql://example.turso.io#test-token",
+    "libsql://",
+])
+def test_a_turso_url_carrying_a_token_is_refused_without_echoing_it(url):
+    with pytest.raises(ConfigurationError, match="TURSO_DATABASE_URL must") as raised:
+        Settings.from_env({"TURSO_DATABASE_URL": url, "TURSO_AUTH_TOKEN": "t"})
+    assert "test-token" not in str(raised.value)
+
+
+def test_settings_built_directly_are_validated_too():
+    with pytest.raises(ConfigurationError, match="AEGIS_DATABASE_BACKEND=turso needs"):
+        Settings(database_backend="turso")
+    with pytest.raises(ConfigurationError, match="configured together"):
+        Settings(turso_database_url="libsql://example.turso.io")
+
+
+def test_the_turso_token_never_appears_in_settings_repr_with_any_backend():
+    for backend in ("turso", "sqlite"):
+        settings = Settings.from_env({**TURSO, "AEGIS_DATABASE_BACKEND": backend})
+        assert "test-token" not in repr(settings) and "test-token" not in str(settings)

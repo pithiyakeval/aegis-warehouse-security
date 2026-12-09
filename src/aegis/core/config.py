@@ -17,6 +17,7 @@ IN_MEMORY_DATABASE = ":memory:"
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 LLM_PROVIDERS = ("ollama", "groq", "gemini", "none")
 LLM_FALLBACKS = ("gemini", "groq", "none")
+DATABASE_BACKENDS = ("sqlite", "turso")
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
@@ -27,6 +28,13 @@ class Settings:
     # ":memory:" keeps observations in RAM only. A file path stores OBSERVATIONS
     # on disk; incidents and notifications are still in memory (see docs).
     database_path: str = IN_MEMORY_DATABASE
+    # Where the mission, analysis, evidence and review stores live: "sqlite" (database_path)
+    # or "turso" (the hosted database below). None = not chosen: Turso when both Turso
+    # settings are present, else SQLite (the behaviour before the setting existed).
+    database_backend: str | None = None
+    # Hosted Turso store. The URL never carries the token; the token is never shown.
+    turso_database_url: str | None = None
+    turso_auth_token: str | None = field(default=None, repr=False)
     visit_gap_minutes: int = 30
     incident_close_after_minutes: int = 10
     hazard_close_after_minutes: int = 60
@@ -60,12 +68,38 @@ class Settings:
     llm_temperature: float = 0.2
     llm_context_tokens: int = 16384
 
+    def __post_init__(self) -> None:
+        if self.database_backend is not None and self.database_backend not in DATABASE_BACKENDS:
+            raise ConfigurationError(f"AEGIS_DATABASE_BACKEND must be one of {', '.join(DATABASE_BACKENDS)}, "
+                                     f"got {self.database_backend!r}")
+        if bool(self.turso_database_url) != bool(self.turso_auth_token):
+            raise ConfigurationError("TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be configured together")
+        if self.turso_database_url:
+            _check_turso_url(self.turso_database_url)
+        if self.database_backend == "turso" and not self.turso_database_url:
+            raise ConfigurationError(
+                "AEGIS_DATABASE_BACKEND=turso needs TURSO_DATABASE_URL and TURSO_AUTH_TOKEN")
+
     @property
     def telemetry_tolerance(self) -> timedelta:
         return timedelta(seconds=self.telemetry_tolerance_seconds)
 
     @property
+    def uses_turso(self) -> bool:
+        """True if the stores use the hosted Turso database (validated: both credentials are set)."""
+        if self.database_backend is not None:
+            return self.database_backend == "turso"
+        return bool(self.turso_database_url and self.turso_auth_token)
+
+    @property
+    def database_backend_name(self) -> str:
+        """The backend in effect, chosen or inferred: "turso" or "sqlite"."""
+        return "turso" if self.uses_turso else "sqlite"
+
+    @property
     def is_persistent(self) -> bool:
+        if self.uses_turso:
+            return True
         return self.database_path != IN_MEMORY_DATABASE
 
     @property
@@ -85,10 +119,16 @@ class Settings:
         database_path = env.get("AEGIS_DATABASE_PATH", defaults.database_path).strip()
         if not database_path:
             raise ConfigurationError("AEGIS_DATABASE_PATH must not be empty")
-        return cls(
+        backend = (env.get("AEGIS_DATABASE_BACKEND") or "").strip().lower() or None
+        turso_url = (env.get("TURSO_DATABASE_URL") or "").strip() or None
+        turso_token = (env.get("TURSO_AUTH_TOKEN") or "").strip() or None
+        return cls(              # __post_init__ validates the database backend and the Turso pair
             environment=env.get("AEGIS_ENV", defaults.environment).strip() or defaults.environment,
             log_level=log_level,
             database_path=database_path,
+            database_backend=backend,
+            turso_database_url=turso_url,
+            turso_auth_token=turso_token,
             visit_gap_minutes=_positive_int(env, "AEGIS_VISIT_GAP_MINUTES",
                                             defaults.visit_gap_minutes),
             incident_close_after_minutes=_positive_int(
@@ -115,6 +155,17 @@ class Settings:
             llm_temperature=_temperature(env, "AEGIS_LLM_TEMPERATURE", defaults.llm_temperature),
             llm_context_tokens=_positive_int(env, "AEGIS_LLM_CONTEXT_TOKENS", defaults.llm_context_tokens),
         )
+
+
+def _check_turso_url(url: str) -> None:
+    """libsql://host[/path] only. A token in the URL (``?authToken=``, user info) would be shown and
+    logged wherever the URL is, so it is refused: the token belongs in TURSO_AUTH_TOKEN."""
+    if not url.startswith("libsql://"):
+        raise ConfigurationError("TURSO_DATABASE_URL must start with libsql://")
+    parts = urlsplit(url)
+    if parts.query or parts.fragment or parts.username or parts.password or not parts.hostname:
+        raise ConfigurationError("TURSO_DATABASE_URL must be libsql://<host> only, without a token or "
+                                 "query; put the token in TURSO_AUTH_TOKEN")
 
 
 def _choice(env: Mapping[str, str], name: str, default: str, allowed: tuple[str, ...]) -> str:

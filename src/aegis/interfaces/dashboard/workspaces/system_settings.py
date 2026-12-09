@@ -39,6 +39,8 @@ from aegis.interfaces.dashboard.state import (
 )
 
 ENV_NAME = {"environment": "AEGIS_ENV", "log_level": "AEGIS_LOG_LEVEL", "database_path": "AEGIS_DATABASE_PATH",
+            "database_backend": "AEGIS_DATABASE_BACKEND",
+            "turso_database_url": "TURSO_DATABASE_URL", "turso_auth_token": "TURSO_AUTH_TOKEN",
             "visit_gap_minutes": "AEGIS_VISIT_GAP_MINUTES",
             "incident_close_after_minutes": "AEGIS_INCIDENT_CLOSE_AFTER_MINUTES",
             "hazard_close_after_minutes": "AEGIS_HAZARD_CLOSE_AFTER_MINUTES",

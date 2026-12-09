@@ -11,6 +11,7 @@ links and the URL change the page directly. ``nav`` is None until the first rend
 """
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import replace
 from typing import Any, cast
@@ -51,7 +52,17 @@ _RENAMED = {"Ask the brain": "AI copilot"}
 
 def settings() -> Settings:
     if "settings" not in ss:
-        ss.settings = Settings.from_env()
+        # Streamlit Community Cloud stores credentials in st.secrets rather than
+        # process environment variables. Environment values take precedence locally.
+        config = dict(os.environ)
+        try:
+            for key, value in st.secrets.items():
+                if isinstance(value, (str, int, float, bool)):
+                    config.setdefault(key, str(value))
+        except Exception:
+            # No secrets file is normal during local development and tests.
+            pass
+        ss.settings = Settings.from_env(config)
     return cast(Settings, ss.settings)
 
 
@@ -156,7 +167,7 @@ def run_question(q: str) -> None:
 
 # ---------------------------------------------------------------- stores
 def video_store() -> VideoIntelligence:
-    """The mission store for this session (a file if AEGIS_DATABASE_PATH is set, else in memory)."""
+    """The mission store for this session (Turso when configured, else SQLite)."""
     if "video" not in ss:
         ss.video = build_video_intelligence(settings())
     return cast(VideoIntelligence, ss.video)

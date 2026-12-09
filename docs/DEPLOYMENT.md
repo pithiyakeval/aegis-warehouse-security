@@ -102,3 +102,94 @@ real data, check that the provider's data handling is acceptable first.
 - **Health check** is Streamlit's `/_stcore/health`.
 - To disable the analyst on a deployment, set `AEGIS_LLM_PROVIDER=none`. The rest of the
   dashboard is unaffected.
+
+
+## Free persistent storage with Turso
+
+AEGIS can use Turso for the mission, video-frame, telemetry, analysis, evidence, and
+incident-review stores. Keep the local SQLite backend for development and tests.
+
+Set these two secrets in the deployment platform (for Streamlit Community Cloud,
+use **App settings → Secrets**):
+
+```toml
+AEGIS_DATABASE_BACKEND = "turso"
+TURSO_DATABASE_URL = "libsql://your-database-region.turso.io"
+TURSO_AUTH_TOKEN = "your-database-auth-token"
+```
+
+`AEGIS_DATABASE_BACKEND` chooses the store explicitly: `turso`, or `sqlite` (the file at
+`AEGIS_DATABASE_PATH`, even when Turso credentials are also present). Set it in every
+deployment. Unset, AEGIS uses Turso when both Turso values are present, else SQLite
+(the behaviour before the setting existed). `turso` without both values, an unknown
+value, or only one of the two Turso values stops start-up with a configuration error. A
+Turso failure is reported (health 503); AEGIS never falls back to SQLite, so data cannot
+end up in the wrong store.
+
+`TURSO_DATABASE_URL` must be `libsql://<host>` only: a URL carrying the token
+(`?authToken=`) is refused, because the URL is shown on the settings page and in logs.
+The token is never logged or included in Settings' representation. The first connection provisions schema version
+5 only when the remote database is at version 0 and contains no user tables. A populated
+or unknown remote database is refused; do not manually reset its schema version.
+
+More detail (see `src/aegis/infrastructure/database/turso/database.py`):
+
+- Provisioning creates exactly the schema the SQLite migrations create, in one atomic
+  request. A remote database at an OLDER schema version is refused, not upgraded: the
+  verified backup that protects SQLite upgrades cannot be made remotely. Back it up (or
+  branch it) and plan that migration separately.
+- The schema version lives in the `_aegis_metadata` table (`PRAGMA user_version` is
+  read-only on Turso Cloud, so a raw `PRAGMA user_version` reads 0 there while
+  `_aegis_metadata` says 5: expected, not a fault). The adapter answers
+  `PRAGMA user_version` from that table.
+- On every open, every expected table, index and trigger must exist (else refused, nothing
+  changed). A definition that differs from the SQLite migrations is logged as a warning;
+  `scripts/check_turso.py` reports it as a failure for a person to review.
+- The mission, analysis, evidence and review stores share one connection per process; it
+  closes when the last store using it is closed (API shutdown, dashboard session end).
+- Every write switches foreign keys on and verifies them inside its transaction; every
+  HTTP request has a timeout; a read retries once after Turso expires an idle stream.
+- Every statement is an HTTPS round trip, so speed depends on the distance between the app
+  and the database region. Loading the demo mission takes about 170 requests.
+
+Check a database before relying on it (credentials from the environment; never printed):
+
+```
+python scripts/check_turso.py              # read-only: reachability, latency, schema version,
+                                           # every object AND its SQL definition vs migrations v1-v5,
+                                           # foreign keys of existing rows (PRAGMA foreign_key_check)
+python scripts/check_turso.py --workflow   # writes simulated data: use an EMPTY, throwaway database
+```
+
+Opt-in tests against a real database (skipped by default):
+
+```
+AEGIS_LIVE_TURSO_TESTS=1 pytest tests/integration/database/test_turso_live.py           # read-only
+AEGIS_LIVE_TURSO_TESTS=1 AEGIS_LIVE_TURSO_SCRATCH=1 pytest tests/integration/database/test_turso_live.py
+                                           # ALSO writes; refused on a database with missions
+```
+
+For local PowerShell testing, set `$env:TURSO_DATABASE_URL` and `$env:TURSO_AUTH_TOKEN`
+for the current shell before starting the dashboard. Do not commit either value.
+
+### Render (API service, when its authentication is in place)
+
+Not deployed: the public write endpoints have no authentication yet (see SECURITY.md).
+
+```yaml
+- type: web
+  name: aegis-api
+  runtime: python
+  plan: free                      # no disk needed: the data lives in Turso
+  buildCommand: pip install --upgrade pip && pip install ".[api]"
+  startCommand: aegis-api --host 0.0.0.0 --port $PORT     # one process, one worker
+  healthCheckPath: /api/v1/health
+  envVars:
+    - {key: PYTHON_VERSION, value: "3.13.7"}            # as render.yaml
+    - {key: AEGIS_ENV, value: production}
+    - {key: AEGIS_DATABASE_BACKEND, value: turso}
+    - {key: TURSO_DATABASE_URL, sync: false}               # set in the dashboard, never in the file
+    - {key: TURSO_AUTH_TOKEN, sync: false}
+```
+
+Keep one worker: the shared Turso connection and the LLM provider cooldowns are per process.

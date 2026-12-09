@@ -16,6 +16,10 @@ dependencies = [
     # Gemini provider (AI analyst fallback): Google's official SDK. Imported only by
     # aegis.infrastructure.llm.gemini.
     "google-genai>=3.8",
+    # Turso (hosted database). Pinned: the adapter (aegis.infrastructure.database.turso)
+    # was verified against this release and relies on its session layer for the request
+    # timeout and batched writes. Re-verify before upgrading.
+    "turso-serverless==0.1.0",
 ]
 
 [project.optional-dependencies]

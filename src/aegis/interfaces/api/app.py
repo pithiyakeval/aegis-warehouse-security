@@ -115,6 +115,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                                                                   "reason": str(exc)})
     else:
         log.info("AEGIS API ready", extra={"persistent": app.state.store.is_persistent,
+                                           "database_backend": settings.database_backend_name,
                                            "environment": settings.environment})
         if not app.state.store.is_persistent:
             log.warning("AEGIS_DATABASE_PATH is not set: the API is using an IN-MEMORY database and "
@@ -131,8 +132,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """Build the API. Settings default to the environment (``Settings.from_env()``)."""
     settings = settings or Settings.from_env()
     if settings.environment == "production" and not settings.is_persistent:
-        raise ConfigurationError("AEGIS_ENV=production requires AEGIS_DATABASE_PATH to be a file; "
-                                 "refusing to run the API on an in-memory database.")
+        raise ConfigurationError("AEGIS_ENV=production requires persistent storage "
+                                 "(AEGIS_DATABASE_BACKEND=turso with its credentials, or AEGIS_DATABASE_PATH "
+                                 "set to a file on a persistent disk); refusing to run the API on an "
+                                 "in-memory database.")
     configure_logging(settings.log_level)
 
     app = FastAPI(title="AEGIS API", version=API_VERSION, description=DESCRIPTION, openapi_tags=TAGS,

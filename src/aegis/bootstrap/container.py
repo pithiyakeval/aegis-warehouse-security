@@ -1,13 +1,17 @@
 """Composition root: the one place that chooses concrete adapters.
 
 Interfaces (dashboard, scripts, a future API) build what they need here instead
-of importing infrastructure directly. Everything is constructed explicitly; there
-are no hidden global singletons.
+of importing infrastructure directly. Everything is constructed explicitly; the one
+shared object is the hosted Turso connection (``_SharedTurso``), which every store
+of a process uses and which closes when the last store using it is closed.
 """
 from __future__ import annotations
 
+import hashlib
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import cast
 
 from aegis.application.analyst.agent import InvestigationAgent
 from aegis.application.analyst.llm import ChatModel
@@ -21,7 +25,7 @@ from aegis.application.ports import ObservationReader, ObservationRepository
 from aegis.application.video import ImportReport, MissionIngestion
 from aegis.application.video_queries import MissionQueries
 from aegis.core.config import IN_MEMORY_DATABASE, Settings
-from aegis.core.exceptions import LLMUnavailableError
+from aegis.core.exceptions import ConfigurationError, LLMUnavailableError
 from aegis.domain.evidence import EvidenceKind
 from aegis.domain.incidents.correlation import IncidentManager
 from aegis.domain.observations import Observation
@@ -39,6 +43,7 @@ from aegis.infrastructure.database.sqlite.video_repositories import (
     SQLiteTelemetryRepository,
     SQLiteVideoFrameRepository,
 )
+from aegis.infrastructure.database.turso.database import TursoDatabase
 from aegis.infrastructure.llm.gemini import GeminiChatModel
 from aegis.infrastructure.llm.groq import MAX_RATE_LIMIT_WAIT_SECONDS, GroqChatModel
 from aegis.infrastructure.llm.ollama import OllamaChatModel
@@ -120,6 +125,7 @@ class VideoIntelligence:
     settings: Settings
     database_path: str
     _database: SQLiteDatabase
+    _closed: bool = field(default=False, repr=False, compare=False)
 
     @property
     def is_persistent(self) -> bool:
@@ -144,18 +150,94 @@ class VideoIntelligence:
         return self._database.is_available()
 
     def close(self) -> None:
-        self._database.close()
+        """Release this store's database (a shared Turso connection stays open for its other users)."""
+        if not self._closed:
+            self._closed = True
+            _release_database(self._database)
 
 
 def build_video_intelligence(settings: Settings | None = None,
                              database_path: str | None = None) -> VideoIntelligence:
-    """Mission, frame and telemetry use cases over SQLite. `database_path` overrides the setting."""
+    """Mission, frame and telemetry use cases over the configured database.
+
+    Turso when both TURSO_* settings are present (shared, see ``_SharedTurso``), else SQLite at
+    ``settings.database_path``. An explicit `database_path` always means SQLite at that path.
+    """
     settings = settings or Settings()
-    path = database_path or settings.database_path
-    db = SQLiteDatabase(path)
+    path, db = _open_configured_database(settings, database_path)
     repos = (SQLiteMissionRepository(db), SQLiteVideoFrameRepository(db),
              SQLiteTelemetryRepository(db), SQLiteCorrelationRepository(db))
     return VideoIntelligence(MissionIngestion(*repos), MissionQueries(*repos), settings, path, db)
+
+class _SharedTurso:
+    """One Turso adapter per database and token for the whole process, reference counted.
+
+    The mission store and the review store (and every dashboard session) use the same
+    adapter, so they see the same data over one connection. A store releases it instead of
+    closing it; the connection closes only when the last store using it is released, so
+    closing one store can never close a connection another store is still using.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._open: dict[str, tuple[TursoDatabase, int]] = {}
+
+    @staticmethod
+    def _key(url: str, token: str) -> str:
+        return hashlib.sha256(f"{url}\n{token}".encode()).hexdigest()   # the token is not kept as a key
+
+    def acquire(self, url: str, token: str) -> TursoDatabase:
+        key = self._key(url, token)
+        with self._lock:
+            db, users = self._open.get(key) or (TursoDatabase(url, token), 0)
+            self._open[key] = (db, users + 1)
+            return db
+
+    def release(self, db: object) -> bool:
+        """True if `db` is a shared adapter (released, and closed by its last user)."""
+        with self._lock:
+            for key, (shared, users) in self._open.items():
+                if shared is db:
+                    if users > 1:
+                        self._open[key] = (shared, users - 1)
+                    else:
+                        del self._open[key]
+                        shared.close()
+                    return True
+        return False
+
+    def users(self, db: object) -> int:
+        with self._lock:
+            return next((users for shared, users in self._open.values() if shared is db), 0)
+
+
+_SHARED_TURSO = _SharedTurso()
+
+
+def _open_configured_database(settings: Settings,
+                              database_path: str | None = None) -> tuple[str, SQLiteDatabase]:
+    """An explicit path (tests, local overrides) is SQLite; otherwise the configured backend
+    (``AEGIS_DATABASE_BACKEND``; unset: Turso when its credentials are present, else SQLite).
+    A Turso failure is raised, never answered with SQLite: data must not go to the wrong store.
+
+    The repositories are typed against ``SQLiteDatabase``. ``TursoDatabase`` provides the same
+    surface (write/query/scalar/now_iso/is_available/close, a sqlite3-like transaction handle and
+    sqlite3 error types); tests/integration/database/test_turso_adapter.py runs the repositories
+    over it to check that, so the cast below states a tested contract.
+    """
+    if database_path is None and settings.uses_turso:
+        url, token = settings.turso_database_url, settings.turso_auth_token
+        if not url or not token:                     # Settings validates this; never reached
+            raise ConfigurationError("Turso storage needs TURSO_DATABASE_URL and TURSO_AUTH_TOKEN")
+        turso = _SHARED_TURSO.acquire(url, token)
+        return turso.path, cast(SQLiteDatabase, turso)
+    path = database_path or settings.database_path
+    return path, SQLiteDatabase(path)
+
+
+def _release_database(db: SQLiteDatabase) -> None:
+    if not _SHARED_TURSO.release(db):
+        db.close()
 
 
 def demo_mission_recording() -> MissionRecording:
@@ -176,29 +258,33 @@ def schema_version_of(video: VideoIntelligence) -> int:
 
 @dataclass
 class IncidentReviews:
-    """Incident review use cases over their own connection to the configured database."""
+    """Incident review use cases over the configured database (Turso: shared with the mission store)."""
 
     service: IncidentReviewService
     database_path: str
     _database: SQLiteDatabase
+    _closed: bool = field(default=False, repr=False, compare=False)
 
     @property
     def is_persistent(self) -> bool:
         return self.database_path != IN_MEMORY_DATABASE
 
     def close(self) -> None:
-        self._database.close()
+        """Release this store's database (a shared Turso connection stays open for its other users)."""
+        if not self._closed:
+            self._closed = True
+            _release_database(self._database)
 
 
 def build_incident_reviews(settings: Settings | None = None,
                            database_path: str | None = None) -> IncidentReviews:
-    """Review status, notes and audit trail in SQLite. `database_path` overrides the setting.
+    """Review status, notes and audit trail in the configured database (as ``build_video_intelligence``).
 
-    With ``:memory:`` the store lives as long as this object (one dashboard session).
+    With Turso this is the SAME adapter the mission store uses. With ``:memory:`` the store
+    lives as long as this object (one dashboard session). `database_path` overrides the setting.
     """
     settings = settings or Settings()
-    path = database_path or settings.database_path
-    db = SQLiteDatabase(path)
+    path, db = _open_configured_database(settings, database_path)
     return IncidentReviews(IncidentReviewService(SQLiteIncidentReviewRepository(db),
                                                  incident_exists=_stored_incident_check(db)), path, db)
 
