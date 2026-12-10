@@ -19,6 +19,7 @@ LLM_PROVIDERS = ("ollama", "groq", "gemini", "none")
 LLM_FALLBACKS = ("gemini", "groq", "none")
 DATABASE_BACKENDS = ("sqlite", "turso")
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+MIN_API_KEY_CHARS = 32
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,17 @@ class Settings:
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     api_cors_origins: tuple[str, ...] = ()
+    # API authentication (``Authorization: Bearer <key>``). Unset: no authentication, which is
+    # accepted only for a loopback-bound API; AEGIS_ENV=production with a non-loopback host
+    # refuses to start without AEGIS_API_KEY. The operator key may do everything; the optional
+    # read key may only read (GET). Never logged or shown.
+    api_key: str | None = field(default=None, repr=False)
+    api_read_key: str | None = field(default=None, repr=False)
+    # Requests per minute per key (per client address for unauthenticated attempts); the analyst
+    # route has its own, lower limit because every question spends language-model tokens.
+    # Enforced when authentication is enabled (a deployed API).
+    api_rate_limit_per_minute: int = 120
+    api_analyst_rate_limit_per_minute: int = 6
     # LLM analyst agent. "ollama" = an Ollama-compatible /api/chat endpoint (local by default;
     # a remotely reachable one for cloud deployments); "groq" = Groq's hosted OpenAI-compatible
     # chat completions API (GPT-OSS); "gemini" = Google's Gemini API; "none" = the analyst is
@@ -79,6 +91,15 @@ class Settings:
         if self.database_backend == "turso" and not self.turso_database_url:
             raise ConfigurationError(
                 "AEGIS_DATABASE_BACKEND=turso needs TURSO_DATABASE_URL and TURSO_AUTH_TOKEN")
+        for name, key in (("AEGIS_API_KEY", self.api_key), ("AEGIS_API_READ_KEY", self.api_read_key)):
+            if key is not None and (len(key) < MIN_API_KEY_CHARS or any(c.isspace() for c in key)):
+                raise ConfigurationError(f"{name} must be at least {MIN_API_KEY_CHARS} characters without "
+                                         "spaces (generate one with: python -c \"import secrets; "
+                                         "print(secrets.token_urlsafe(32))\")")
+        if self.api_read_key is not None and self.api_key is None:
+            raise ConfigurationError("AEGIS_API_READ_KEY needs AEGIS_API_KEY (the operator key) as well")
+        if self.api_read_key is not None and self.api_read_key == self.api_key:
+            raise ConfigurationError("AEGIS_API_READ_KEY must differ from AEGIS_API_KEY")
 
     @property
     def telemetry_tolerance(self) -> timedelta:
@@ -95,6 +116,11 @@ class Settings:
     def database_backend_name(self) -> str:
         """The backend in effect, chosen or inferred: "turso" or "sqlite"."""
         return "turso" if self.uses_turso else "sqlite"
+
+    @property
+    def api_auth_enabled(self) -> bool:
+        """True when the REST API requires a key (``AEGIS_API_KEY`` is set)."""
+        return self.api_key is not None
 
     @property
     def is_persistent(self) -> bool:
@@ -140,6 +166,12 @@ class Settings:
             api_host=env.get("AEGIS_API_HOST", defaults.api_host).strip() or defaults.api_host,
             api_port=_port(env, "AEGIS_API_PORT", defaults.api_port),
             api_cors_origins=_origins(env.get("AEGIS_API_CORS_ORIGINS", "")),
+            api_key=(env.get("AEGIS_API_KEY") or "").strip() or None,
+            api_read_key=(env.get("AEGIS_API_READ_KEY") or "").strip() or None,
+            api_rate_limit_per_minute=_positive_int(env, "AEGIS_API_RATE_LIMIT_PER_MINUTE",
+                                                    defaults.api_rate_limit_per_minute),
+            api_analyst_rate_limit_per_minute=_positive_int(env, "AEGIS_API_ANALYST_RATE_LIMIT_PER_MINUTE",
+                                                            defaults.api_analyst_rate_limit_per_minute),
             llm_provider=_choice(env, "AEGIS_LLM_PROVIDER", defaults.llm_provider, LLM_PROVIDERS),
             ollama_base_url=_url(env, "AEGIS_OLLAMA_BASE_URL", defaults.ollama_base_url),
             ollama_model=(env.get("AEGIS_OLLAMA_MODEL") or "").strip() or defaults.ollama_model,

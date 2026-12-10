@@ -1,7 +1,7 @@
 # Running and deploying AEGIS with the AI analyst
 
 Nothing here has been deployed. This page describes how to run AEGIS locally with Ollama,
-and how to prepare a Render deployment of the dashboard.
+how the Render Blueprint for the REST API is set up, and how to use Turso for storage.
 
 ## Local (development)
 
@@ -42,66 +42,49 @@ python -m pytest -q tests/analyst/test_ollama_live.py
 
 ## Render (prepared, not deployed)
 
-`render.yaml` in the repository root is a Render Blueprint for **the dashboard only**. The
-REST API is not deployed: it has no authentication, and its write and analyst routes exist only
-on a loopback address.
+`render.yaml` in the repository root is a Render Blueprint for **the REST API only**
+(`aegis-api`, Render Free, Turso, Groq with Gemini fallback, API-key authentication). The
+dashboard runs on Streamlit Community Cloud and is not part of the blueprint. The step-by-step
+guide, release gates and rollback are in [RENDER_DEPLOYMENT.md](RENDER_DEPLOYMENT.md); the
+post-deployment checks are in [PRODUCTION_SMOKE_TEST.md](PRODUCTION_SMOKE_TEST.md).
 
-### The model must be reachable from Render
+### The model must be reachable from the deployment
 
-A model running on your laptop is not reachable from Render. **Do not expose a local Ollama
-(port 11434) to the internet to make it reachable**: it has no authentication. Use one of:
+A model running on your laptop is not reachable from Render or Streamlit Cloud. **Do not
+expose a local Ollama (port 11434) to the internet to make it reachable**: it has no
+authentication. The blueprint uses Groq with Gemini as automatic fallback:
 
-1. **Ollama's hosted API.** Create an API key at ollama.com (Settings → API keys). Set
-   `AEGIS_OLLAMA_BASE_URL=https://ollama.com` and `AEGIS_OLLAMA_API_KEY=<key>`. Set
-   `AEGIS_OLLAMA_MODEL` to a model the hosted API lists (`https://ollama.com/api/tags`) that
-   supports tool calling. Which models are offered, and their limits and prices, are decided by
-   Ollama; check before relying on one. AEGIS sends the key as `Authorization: Bearer`, the
-   scheme Ollama documents for direct API access.
-2. **Your own Ollama server** on a machine with a GPU, behind an HTTPS reverse proxy that
-   requires a bearer token (the same `AEGIS_OLLAMA_API_KEY` header).
-3. **Groq.** Create an API key at console.groq.com. Set `AEGIS_LLM_PROVIDER=groq` and
-   `GROQ_API_KEY=<key>`. `AEGIS_GROQ_MODEL` defaults to `openai/gpt-oss-20b`. Groq has a free
-   tier with low per-minute limits (see AI_AGENT_ARCHITECTURE.md, "Groq"); its models, limits
-   and prices are decided by Groq, so check them before relying on one. `render.yaml` does not
-   list the Groq variables yet; add them in the Render dashboard as secret environment
-   variables (or add `sync: false` entries to the blueprint).
-4. **Groq with Gemini as automatic fallback.** As 3, plus `GEMINI_API_KEY=<key>` (Google AI
-   Studio). `AEGIS_LLM_FALLBACK` defaults to `gemini`. When Groq is rate limited or down, the
-   investigation continues on Gemini; the question, mission summary and tool results then also
-   go to Google. Gemini's free-tier limits and data terms are Google's; check them first.
+- **Groq.** Create an API key at console.groq.com; `GROQ_API_KEY=<key>`,
+  `AEGIS_LLM_PROVIDER=groq`. `AEGIS_GROQ_MODEL` defaults to `openai/gpt-oss-20b`. The free tier
+  has low per-minute limits (see AI_AGENT_ARCHITECTURE.md, "Groq"); models, limits and prices
+  are Groq's, so check them before relying on one.
+- **Gemini fallback.** `GEMINI_API_KEY=<key>` (Google AI Studio); `AEGIS_LLM_FALLBACK=gemini`.
+  When Groq is rate limited or down, the investigation continues on Gemini; the question,
+  mission summary and tool results then also go to Google. Gemini's free-tier limits and data
+  terms are Google's; check them first.
+- Alternatives: Ollama's hosted API (`AEGIS_OLLAMA_BASE_URL=https://ollama.com`,
+  `AEGIS_OLLAMA_API_KEY`), or your own Ollama behind an HTTPS reverse proxy that requires a
+  bearer token. For Ollama, the status probe asks `/api/tags` and `/api/show`; a host without
+  `/api/show` shows "tool calling unverified".
 
-For Ollama, AEGIS's status probe asks `/api/tags` and `/api/show`. If a host does not serve
-`/api/show`, the dashboard shows "tool calling unverified" and still allows questions. The
-first answer's tool trace then shows whether the model really called tools.
-
-What is sent to the endpoint: the system prompt, the question, the mission summary and the
-tool results (frame descriptions, telemetry, incidents). It is simulated demo data here; with
-real data, check that the provider's data handling is acceptable first.
-
-### Steps
-
-1. Push the repository to GitHub (this has not been done as part of this work).
-2. In Render: **New → Blueprint**, select the repository. Render reads `render.yaml`.
-3. Enter the `sync: false` values when prompted: `AEGIS_OLLAMA_BASE_URL`,
-   `AEGIS_OLLAMA_MODEL`, `AEGIS_OLLAMA_API_KEY`. The key is stored as a Render secret and
-   never committed.
-4. After the first deploy, open the dashboard: **Video intelligence → Load simulated demo
-   mission**, then **AI analyst → Run deterministic security analysis**, then ask.
+What is sent to the model provider: the system prompt, the question, the mission summary and
+the tool results (frame descriptions, telemetry, incidents). It is simulated demo data here;
+with real data, check that the provider's data handling is acceptable first.
 
 ### Notes
 
-- **Persistent disk.** `AEGIS_DATABASE_PATH=/var/data/aegis.db` lives on a Render disk,
-  which needs a paid instance (`plan: starter` in the blueprint). Without a disk, remove the
-  `disk` block and set `AEGIS_DATABASE_PATH=:memory:`. Each browser session then starts
-  empty, and the demo mission must be loaded per session.
-- **Timeout.** The blueprint sets `AEGIS_LLM_TIMEOUT_SECONDS=120`, which suits a hosted
-  model. Raise it for a slow self-hosted one.
-- **No login.** Anyone with the Render URL can use the dashboard and the analyst. That
-  spends model tokens on your key. Share the URL only with reviewers, set a spending limit at
-  the provider if it offers one, and revoke the key when the review ends.
-- **Health check** is Streamlit's `/_stcore/health`.
-- To disable the analyst on a deployment, set `AEGIS_LLM_PROVIDER=none`. The rest of the
-  dashboard is unaffected.
+- **Authentication.** The blueprint has Render generate `AEGIS_API_KEY`. Every route except
+  `/api/v1/health` and `/api/v1/health/live` needs it (see SECURITY.md). The API refuses to
+  start in production on a public address without it.
+- **No disk.** Render Free has an ephemeral filesystem and sleeps after idle time. Data lives
+  in Turso; interrupted analyst investigations and rate-limit counters are in process memory
+  and are lost on a restart or sleep.
+- **Timeout.** The blueprint sets `AEGIS_LLM_TIMEOUT_SECONDS=60` per model request, which
+  suits a hosted model.
+- **Dashboard.** The Streamlit dashboard has no login: anyone with its URL can use it and the
+  analyst, which spends model tokens on your key. Share the URL only with reviewers, set a
+  spending limit at the provider if it offers one, and revoke the key when the review ends.
+- To disable the analyst on a deployment, set `AEGIS_LLM_PROVIDER=none`.
 
 
 ## Free persistent storage with Turso
@@ -172,24 +155,13 @@ AEGIS_LIVE_TURSO_TESTS=1 AEGIS_LIVE_TURSO_SCRATCH=1 pytest tests/integration/dat
 For local PowerShell testing, set `$env:TURSO_DATABASE_URL` and `$env:TURSO_AUTH_TOKEN`
 for the current shell before starting the dashboard. Do not commit either value.
 
-### Render (API service, when its authentication is in place)
+### Turso on Render
 
-Not deployed: the public write endpoints have no authentication yet (see SECURITY.md).
-
-```yaml
-- type: web
-  name: aegis-api
-  runtime: python
-  plan: free                      # no disk needed: the data lives in Turso
-  buildCommand: pip install --upgrade pip && pip install ".[api]"
-  startCommand: aegis-api --host 0.0.0.0 --port $PORT     # one process, one worker
-  healthCheckPath: /api/v1/health
-  envVars:
-    - {key: PYTHON_VERSION, value: "3.13.7"}            # as render.yaml
-    - {key: AEGIS_ENV, value: production}
-    - {key: AEGIS_DATABASE_BACKEND, value: turso}
-    - {key: TURSO_DATABASE_URL, sync: false}               # set in the dashboard, never in the file
-    - {key: TURSO_AUTH_TOKEN, sync: false}
-```
+The API blueprint is `render.yaml`; the full procedure is
+[RENDER_DEPLOYMENT.md](RENDER_DEPLOYMENT.md). For the database it sets
+`AEGIS_DATABASE_BACKEND=turso` and takes `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN` as
+`sync: false` secrets entered in the Render dashboard; no disk and no `AEGIS_DATABASE_PATH`
+(Render Free's disk is ephemeral). Run `python scripts/check_turso.py` (read-only) against
+the production database before the first deploy.
 
 Keep one worker: the shared Turso connection and the LLM provider cooldowns are per process.

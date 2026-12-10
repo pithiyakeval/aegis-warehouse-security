@@ -95,7 +95,11 @@ def test_the_answer_is_structured_with_verified_evidence(make_agent: Any, kit: A
     kinds = {e.evidence_id: e.kind for e in f.evidence}  # stored facts, not model text
     assert kinds == {I_VAN: "INCIDENT", F_VAN: "FRAME"}
     assert [i["incident_id"] for i in r.incidents] == [I_VAN] and r.incidents[0]["level"] == "HIGH"
-    assert r.removed_citations == [] and r.confidence == 0.9 and r.model == "scripted-test-model"
+    assert r.removed_citations == [] and r.model == "scripted-test-model"
+    # Calibrated (hardening, 2026-12-10): the model's 0.9 is kept as model_confidence, but on a
+    # SIMULATED mission with text-based perception AEGIS caps it at 0.7 and says why.
+    assert r.model_confidence == 0.9 and r.confidence == 0.7 and r.confidence_label == "MODERATE"
+    assert any("simulated" in b.lower() for b in r.confidence_basis)
     assert (
         r.recommendations == ["Review gate footage."]
         and "Model note: Descriptions are text." in r.limitations

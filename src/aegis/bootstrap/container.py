@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import cast
 
-from aegis.application.analyst.agent import InvestigationAgent
+from aegis.application.analyst.agent import InvestigationAgent, Pending
 from aegis.application.analyst.llm import ChatModel
 from aegis.application.analyst.tools import AnalystTools
 from aegis.application.evidence import EvidenceService
@@ -380,13 +380,17 @@ def build_analyst_tools(video: VideoIntelligence) -> AnalystTools:
     return AnalystTools(video.queries, build_evidence_service(video))
 
 
-def build_analyst(video: VideoIntelligence, model: ChatModel | None = None) -> InvestigationAgent:
+def build_analyst(
+    video: VideoIntelligence, model: ChatModel | None = None, *, pending: Pending | None = None
+) -> InvestigationAgent:
     """The bounded investigation agent over a mission store and the configured (or given) model.
 
     With a provider chain (e.g. Groq then Gemini), the fallback provider is also the agent's
     finalizer: it may write the final answer from the already retrieved evidence when the
     primary cannot generate the structured answer even on a simpler retry. It never runs tools.
+    ``pending``: the process's store of interrupted investigations (the API keeps one), so an
+    investigation no model could finish can be resumed without re-running its tools.
     """
     chat = model or build_chat_model(video.settings)
     finalizer = chat.fallback_model if isinstance(chat, FallbackChatModel) else None
-    return InvestigationAgent(chat, build_analyst_tools(video), finalizer=finalizer)
+    return InvestigationAgent(chat, build_analyst_tools(video), finalizer=finalizer, pending=pending)

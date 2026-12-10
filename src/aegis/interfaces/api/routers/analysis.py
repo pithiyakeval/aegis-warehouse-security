@@ -10,7 +10,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Response, status
 
 from aegis.application.mission_analysis import AnalysisOutcome
-from aegis.interfaces.api.dependencies import AnalysisDep, EvidenceDep, require_local_client
+from aegis.interfaces.api.dependencies import AnalysisDep, EvidenceDep, require_trusted_caller
 from aegis.interfaces.api.errors import ApiError
 from aegis.interfaces.api.schemas.common import MissionIdPath, errors
 from aegis.interfaces.api.schemas.evidence import AnalysisRunResponse, MissionAnalysisResponse
@@ -36,8 +36,9 @@ def get_analysis(mission_id: MissionIdPath, evidence: EvidenceDep) -> MissionAna
 
 
 @write_router.post("/missions/{mission_id}/analysis", response_model=AnalysisRunResponse,
-                   status_code=status.HTTP_201_CREATED, summary="Analyse a mission (localhost only)",
-                   dependencies=[Depends(require_local_client)],
+                   status_code=status.HTTP_201_CREATED,
+                   summary="Analyse a mission (operator key, or localhost only without authentication)",
+                   dependencies=[Depends(require_trusted_caller)],
                    responses={200: {"model": AnalysisRunResponse,
                                     "description": "Already analysed with identical settings and evidence; "
                                                    "nothing was written."},
@@ -50,8 +51,9 @@ def run_analysis(mission_id: MissionIdPath, analysis: AnalysisDep, evidence: Evi
     out of date, and `CONFLICTING_RECORD` when it was analysed with different settings or evidence (the
     stored analysis is kept; re-analysis is not supported). Nothing is written on any error.
 
-    Accepted only from the local machine (`LOCALHOST_ONLY`, 403), and present only when the API is bound
-    to a loopback address: the API has no authentication."""
+    With authentication enabled (`AEGIS_API_KEY`): accepted only with the operator key (401/403).
+    Without it: accepted only from the local machine (`LOCALHOST_ONLY`, 403), and present only when the
+    API is bound to a loopback address."""
     result = analysis.analyse(mission_id)
     stored = _stored(mission_id, evidence)
     if result.outcome is AnalysisOutcome.UNCHANGED:

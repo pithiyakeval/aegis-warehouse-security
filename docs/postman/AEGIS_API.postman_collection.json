@@ -1,13 +1,28 @@
 {
   "info": {
     "name": "AEGIS API v1",
-    "description": "Requests for the AEGIS REST API (/api/v1). Start the API with `aegis-api` (or `uvicorn aegis.interfaces.api.app:app --host 127.0.0.1 --port 8000`) and load the simulated demo mission with `python scripts/load_demo_mission.py`. The API has NO authentication; use it on localhost only. Timestamps are site-local ISO 8601 without a UTC offset. Data is stored or simulated: no live drone or video is connected. Security analysis and evidence: run `POST /missions/{mission_id}/analysis` first (localhost only); the Incidents and Evidence requests then read the stored results. The analysis is the deterministic keyword reader and security rules, not a language model or computer vision.",
+    "description": "Requests for the AEGIS REST API (/api/v1). Start the API with `aegis-api` (or `uvicorn aegis.interfaces.api.app:app --host 127.0.0.1 --port 8000`) and load the simulated demo mission with `python scripts/load_demo_mission.py`. Authentication: when the API has AEGIS_API_KEY set, put the key in the collection variable `api_key` (better: in a Postman environment or vault as a secret, never in this file); every request then sends `Authorization: Bearer {{api_key}}`. Without AEGIS_API_KEY the API is unauthenticated and must stay on localhost; leave `api_key` empty. Timestamps are site-local ISO 8601 without a UTC offset. Data is stored or simulated: no live drone or video is connected. Security analysis and evidence: run `POST /missions/{mission_id}/analysis` first (operator key, or localhost without keys); the Incidents and Evidence requests then read the stored results. The analysis is the deterministic keyword reader and security rules, not a language model or computer vision.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{api_key}}",
+        "type": "string"
+      }
+    ]
   },
   "variable": [
     {
       "key": "base_url",
       "value": "http://127.0.0.1:8000"
+    },
+    {
+      "key": "api_key",
+      "value": "",
+      "type": "secret"
     },
     {
       "key": "mission_id",
@@ -36,6 +51,10 @@
     {
       "key": "evidence_frame_id",
       "value": ""
+    },
+    {
+      "key": "investigation_id",
+      "value": "00000000000000000000000000000000"
     }
   ],
   "item": [
@@ -929,7 +948,7 @@
       "name": "Analysis",
       "item": [
         {
-          "name": "Analyse mission (localhost only)",
+          "name": "Analyse mission (operator key)",
           "request": {
             "method": "POST",
             "header": [],
@@ -1354,7 +1373,7 @@
       "name": "AI Analyst",
       "item": [
         {
-          "name": "Language model status (localhost only)",
+          "name": "Language model status (operator key)",
           "request": {
             "method": "GET",
             "header": [],
@@ -1390,7 +1409,7 @@
           ]
         },
         {
-          "name": "Ask the AI analyst (localhost only)",
+          "name": "Ask the AI analyst (operator key)",
           "request": {
             "method": "POST",
             "header": [
@@ -1436,6 +1455,43 @@
                   "    pm.expect(r.response.tool_trace.length > 0).to.eql(true);",
                   "    pm.expect(r.response.mission_id).to.eql(pm.collectionVariables.get(\"mission_id\"));",
                   "    pm.expect(r.conversation.turns.length > 0).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Resume an interrupted investigation",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/missions/{{mission_id}}/analyst/investigations/{{investigation_id}}/resume",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "missions",
+                "{{mission_id}}",
+                "analyst",
+                "investigations",
+                "{{investigation_id}}",
+                "resume"
+              ]
+            },
+            "description": "When every language model became unavailable after evidence was retrieved, the question's 503 carries details.investigation_id and details.partial_response (the tool trace and stored evidence, no interpretation). This writes the final answer from that SAME evidence: no tool runs again. Kept in the API process for 30 minutes; 404 INVESTIGATION_NOT_FOUND after that, after a restart, or for the placeholder ID below. Set investigation_id from the 503 first."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"answered, or the investigation is no longer kept\", function () {",
+                  "    pm.expect([200, 404]).to.include(pm.response.code);",
                   "});"
                 ]
               }

@@ -27,6 +27,7 @@ from aegis.bootstrap.container import (
 from aegis.core.config import Settings
 from aegis.core.exceptions import DatabaseUnavailableError
 from aegis.interfaces.api.errors import ApiError
+from aegis.interfaces.api.security import authenticated_operator
 
 
 def get_settings(request: Request) -> Settings:
@@ -70,9 +71,10 @@ def get_chat_model(request: Request) -> ChatModel:
     return build_chat_model(settings)
 
 
-def get_analyst(store: Annotated[VideoIntelligence, Depends(get_store)],
+def get_analyst(request: Request, store: Annotated[VideoIntelligence, Depends(get_store)],
                 model: Annotated[ChatModel, Depends(get_chat_model)]) -> InvestigationAgent:
-    return build_analyst(store, model)
+    """The agent, with the process's store of interrupted investigations (for resumption)."""
+    return build_analyst(store, model, pending=getattr(request.app.state, "pending_investigations", None))
 
 
 def is_loopback(host: str | None) -> bool:
@@ -94,6 +96,18 @@ def require_local_client(request: Request) -> None:
     if not is_loopback(client):
         raise ApiError(403, "LOCALHOST_ONLY", "This operation is accepted only from the local machine "
                                               "(the API has no authentication).")
+
+
+def require_trusted_caller(request: Request) -> None:
+    """Writes and the AI analyst: the OPERATOR key when authentication is enabled, otherwise only
+    a client on this machine (D8). The security middleware has already refused missing or
+    read-only keys; this is the route's own check, so a mounting mistake cannot open the route."""
+    settings: Settings = request.app.state.settings
+    if settings.api_auth_enabled:
+        if not authenticated_operator(request):
+            raise ApiError(403, "FORBIDDEN", "This operation needs the operator API key.")
+        return
+    require_local_client(request)
 
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]

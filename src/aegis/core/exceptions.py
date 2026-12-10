@@ -7,6 +7,7 @@ to an operator: they never contain secrets or stack traces.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 
 class AegisError(Exception):
@@ -93,6 +94,35 @@ class LLMTemporarilyUnavailableError(LLMUnavailableError):
         super().__init__(message)
         self.retry_after = retry_after
         self.rate_limited = rate_limited  # True: a rate limit or quota (HTTP 429/413); False: an outage
+
+
+class InvestigationInterruptedError(LLMTemporarilyUnavailableError):
+    """No language model was available part-way through an investigation that had already
+    retrieved evidence. The work is not discarded: ``partial`` is the investigation so far (tool
+    trace and retrieved stored evidence, no interpretation), and when ``resumable`` the agent kept
+    it under ``investigation_id`` so the final answer can be written later WITHOUT re-running any
+    tool. Still a ``LLMTemporarilyUnavailableError``: callers that only know that type see the same
+    failure as before (HTTP 503)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        investigation_id: str,
+        resumable: bool,
+        partial: dict[str, Any] | None = None,
+        retry_after: float | None = None,
+        rate_limited: bool = False,
+    ) -> None:
+        super().__init__(message, retry_after=retry_after, rate_limited=rate_limited)
+        self.investigation_id = investigation_id
+        self.resumable = resumable
+        self.partial = partial
+
+
+class InvestigationNotFoundError(AegisError):
+    """No saved investigation has this ID for this mission (never saved, expired, already
+    resumed, or the process restarted). Ask the question again."""
 
 
 class LLMResponseError(AegisError):

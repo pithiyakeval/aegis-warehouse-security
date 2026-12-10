@@ -8,11 +8,18 @@ A controlled tool-calling loop (no LangGraph; it is not installed and not needed
 3. at most ``MAX_ROUNDS`` model rounds and ``MAX_TOOL_CALLS`` tool executions per question;
 4. the model writes a structured answer (JSON schema enforced by the provider);
 5. the agent validates it: cited IDs must appear in the retrieved evidence, timestamps must
-   match retrieved timestamps, unsupported findings are removed, and every change is
-   reported in ``limitations``.
+   match retrieved timestamps, unsupported findings are removed, a finding about a stored
+   incident takes that incident's level, the confidence is capped by what the evidence can
+   support, and every change is reported in ``limitations`` or ``confidence_basis``.
 
 Stored facts (incidents, evidence snippets, the tool trace) come from tool results; the
 model's text is interpretation and is labelled as such.
+
+Failures never discard the investigation. If no language model is available after evidence was
+retrieved, ``InvestigationInterruptedError`` carries the investigation so far (tool trace and
+stored evidence, no interpretation); if no model writes a valid answer, the response says so and
+keeps the same. In both cases, with a ``PendingInvestigations`` store, ``resume`` later writes
+the final answer from the SAME evidence: no tool runs again.
 """
 
 from __future__ import annotations
@@ -20,25 +27,39 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
+import uuid
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from pydantic import ValidationError
 
 from aegis.application.analyst.llm import ChatModel
+from aegis.application.analyst.recovery import PendingInvestigations
 from aegis.application.analyst.schemas import (
     AgentResponse,
     AnswerDraft,
+    ConfidenceLabel,
     Conversation,
     EvidenceRef,
     Finding,
+    InvestigationStatus,
+    ModelCall,
+    RecommendationsScope,
+    Severity,
+    SeverityBasis,
     ToolExecution,
+    origin_of,
 )
 from aegis.application.analyst.tools import AnalystTools, EvidenceSnippet, ToolResult
 from aegis.core.exceptions import (
     InvalidInputError,
+    InvestigationInterruptedError,
+    InvestigationNotFoundError,
     LLMResponseError,
     LLMStructuredOutputError,
+    LLMTemporarilyUnavailableError,
     LLMUnavailableError,
     MissionNotFoundError,
 )
@@ -50,6 +71,34 @@ MAX_ROUNDS = 4
 MAX_TOOL_CALLS = 8
 MAX_QUESTION_CHARS = 1000
 MAX_PRIOR_IDS = 60
+MAX_RETRIEVED_EVIDENCE = 40  # stored records listed in ``retrieved_evidence`` (most recent kept)
+
+# ---------------------------------------------------------------- confidence calibration
+# The model's own confidence is an opinion. AEGIS caps it deterministically by what the stored
+# evidence can support; each cap that applies is explained in ``confidence_basis``.
+CAP_NO_FINDINGS = 0.5
+CAP_SIMULATED = 0.7
+CAP_TELEMETRY_ONLY = 0.5
+CAP_INCOMPLETE = 0.6
+CAP_NOT_INVESTIGATED = 0.4
+CAP_LIMITATION_STEP = 0.05  # each limitation the model itself states lowers its ceiling...
+CAP_LIMITATION_FLOOR = 0.5  # ...but never below this
+LABEL_LOW, LABEL_HIGH = 0.4, 0.75  # < LOW: LOW; < HIGH: MODERATE; else HIGH
+
+_LEVEL_RANK: dict[str, int] = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+_SEVERITIES: dict[str, Severity] = {
+    "INFO": "INFO",
+    "LOW": "LOW",
+    "MEDIUM": "MEDIUM",
+    "HIGH": "HIGH",
+    "CRITICAL": "CRITICAL",
+}
+# Highest severity a finding may have when it cites no stored incident or rule hit: frames and
+# text detections can describe a situation but no rule judged it; telemetry describes only the drone.
+_MODEL_SEVERITY_CAP: dict[str, Severity] = {"observation": "MEDIUM", "telemetry": "INFO"}
+_EVIDENCE_KINDS = frozenset(
+    {"MISSION", "FRAME", "TELEMETRY", "DETECTION", "RULE_HIT", "INCIDENT", "NOTIFICATION", "AUDIT"}
+)
 
 SYSTEM_PROMPT = (
     "You are AEGIS, an evidence-grounded drone and warehouse security analyst.\n"
@@ -157,6 +206,49 @@ def _dedupe(items: list[str]) -> list[str]:
     return list(dict.fromkeys(i for i in items if i))
 
 
+def _label(confidence: float) -> ConfidenceLabel:
+    if confidence <= 0:
+        return "NONE"
+    if confidence < LABEL_LOW:
+        return "LOW"
+    return "MODERATE" if confidence < LABEL_HIGH else "HIGH"
+
+
+@dataclass
+class InvestigationState:
+    """Everything an investigation has gathered: enough to write (or re-write) its final answer
+    without running any tool again. Never persisted; see ``PendingInvestigations``."""
+
+    investigation_id: str
+    mission_id: str
+    question: str
+    conversation: Conversation
+    messages: list[ChatMessage]
+    results: list[ToolResult] = field(default_factory=list)
+    trace: list[ToolExecution] = field(default_factory=list)
+    prior_ids: set[str] = field(default_factory=set)
+    prior_snippets: dict[str, EvidenceSnippet] = field(default_factory=dict)
+    notices: list[str] = field(default_factory=list)
+    model_calls: list[ModelCall] = field(default_factory=list)
+    rounds: int = 0
+    tool_calls: int = 0
+    budget_note: str | None = None
+    interruption: str | None = None  # why the investigation stopped early, if it did
+    started: float = field(default_factory=time.monotonic)
+
+    @property
+    def context(self) -> dict[str, Any]:
+        """Correlation fields for every log line of this investigation (no question text, no keys)."""
+        return {
+            "investigation_id": self.investigation_id,
+            "mission_id": self.mission_id,
+            "conversation_id": self.conversation.conversation_id,
+        }
+
+
+Pending = PendingInvestigations[InvestigationState]
+
+
 class InvestigationAgent:
     def __init__(
         self,
@@ -166,15 +258,20 @@ class InvestigationAgent:
         max_rounds: int = MAX_ROUNDS,
         max_tool_calls: int = MAX_TOOL_CALLS,
         finalizer: ChatModel | None = None,
+        pending: Pending | None = None,
     ) -> None:
         """``finalizer``: a second model that may write ONLY the final answer, from the same
         retrieved evidence, when ``model`` cannot generate the structured answer even on a
-        simpler retry (``LLMStructuredOutputError``). It is never offered tools."""
+        simpler retry (``LLMStructuredOutputError``). It is never offered tools.
+
+        ``pending``: where interrupted or unanswered investigations are kept for ``resume``.
+        Without it they are still returned (never discarded) but cannot be resumed."""
         self._model = model
         self._tools = tools
         self._max_rounds = max_rounds
         self._max_calls = max_tool_calls
         self._finalizer = finalizer
+        self._pending = pending
 
     @property
     def model_name(self) -> str:
@@ -192,70 +289,118 @@ class InvestigationAgent:
         if conversation is None or conversation.mission_id != mission_id:
             conversation = Conversation(mission_id=mission_id)
 
-        trace: list[ToolExecution] = []
-        results: list[ToolResult] = []
+        state = InvestigationState(
+            investigation_id=uuid.uuid4().hex,
+            mission_id=mission_id,
+            question=question,
+            conversation=conversation,
+            messages=[],
+        )
         context = self._tools.execute("get_mission_summary", {}, mission_id=mission_id)
         if not context.ok:
             raise MissionNotFoundError(mission_id)
-        self._record(trace, results, context, round_no=0, requested_by="agent")
+        self._record(state, context, round_no=0, requested_by="agent")
+        log.info(
+            "analyst investigation started",
+            extra={
+                **state.context,
+                "question_chars": len(question),
+                "follow_up_turns": len(conversation.turns),
+            },
+        )
 
-        prior_ids, prior_snippets = self._verified_prior(conversation, mission_id)
-        messages = self._opening(mission_id, question, conversation, context)
-        rounds, model_calls, nudged = 0, 0, False
-        notices: list[str] = []  # provider notes (e.g. an automatic fallback), shown with the answer
-        budget_note: str | None = None
-        while rounds < self._max_rounds:
-            rounds += 1
-            reply = self._chat(notices, messages, self._tools.specs(), max_tokens=TOOL_ROUND_TOKENS)
+        state.prior_ids, state.prior_snippets = self._verified_prior(conversation, mission_id)
+        state.messages = self._opening(mission_id, question, conversation, context)
+        try:
+            self._investigate(state)
+        except LLMTemporarilyUnavailableError as exc:
+            if state.tool_calls == 0:  # only the context summary: nothing worth keeping
+                log.warning(
+                    "analyst investigation failed before any evidence was requested",
+                    extra={**state.context, "error_type": type(exc).__name__},
+                )
+                raise
+            raise self._interrupted(state, exc, stage="investigation") from exc
+        return self._conclude(state)
+
+    def resume(self, mission_id: str, investigation_id: str) -> tuple[AgentResponse, Conversation]:
+        """Write the final answer of a kept investigation from its ALREADY retrieved evidence.
+
+        No tool runs and nothing is re-read. ``InvestigationNotFoundError`` when nothing is kept
+        under this ID for this mission (expired, resumed already, or another process).
+        """
+        state = self._pending.take(investigation_id, mission_id) if self._pending is not None else None
+        if state is None:
+            raise InvestigationNotFoundError(
+                f"No interrupted investigation {investigation_id} is kept for mission {mission_id} "
+                "(it expired, was already resumed, or the service restarted). Ask the question again."
+            )
+        state.notices.append(
+            f"Resumed investigation {investigation_id}: the final answer was written from the evidence "
+            "retrieved before the interruption. No tool was run again."
+        )
+        log.info("analyst investigation resumed", extra={**state.context, "tools": state.tool_calls})
+        return self._conclude(state)
+
+    # ------------------------------------------------------------------ steps
+    def _investigate(self, state: InvestigationState) -> None:
+        nudged = False
+        while state.rounds < self._max_rounds:
+            state.rounds += 1
+            reply = self._chat(
+                state,
+                state.messages,
+                self._tools.specs(),
+                max_tokens=TOOL_ROUND_TOKENS,
+                stage=f"round {state.rounds}",
+            )
             message = reply.message
             if not message.tool_calls:
-                if model_calls == 0 and not nudged:
+                if state.tool_calls == 0 and not nudged:
                     nudged = True
                     if message.content:
-                        messages.append(ChatMessage(role="assistant", content=message.content))
-                    messages.append(ChatMessage(role="user", content=NUDGE))
+                        state.messages.append(ChatMessage(role="assistant", content=message.content))
+                    state.messages.append(ChatMessage(role="user", content=NUDGE))
                     continue
                 break
-            messages.append(message)
+            state.messages.append(message)
             for call in message.tool_calls:
-                if model_calls >= self._max_calls:
-                    budget_note = (
+                if state.tool_calls >= self._max_calls:
+                    state.budget_note = (
                         f"The tool budget ({self._max_calls} executions per question) was reached; "
                         "further tool calls were not executed."
                     )
-                    messages.append(
+                    state.messages.append(
                         ChatMessage(
                             role="tool",
                             tool_name=call.name,
                             tool_call_id=call.call_id,
-                            content=json.dumps({"ok": False, "error": budget_note}),
+                            content=json.dumps({"ok": False, "error": state.budget_note}),
                         )
                     )
                     continue
-                model_calls += 1
-                result = self._tools.execute(call.name, call.arguments, mission_id=mission_id)
-                self._record(trace, results, result, round_no=rounds, requested_by="model")
-                messages.append(
+                state.tool_calls += 1
+                result = self._tools.execute(call.name, call.arguments, mission_id=state.mission_id)
+                self._record(state, result, round_no=state.rounds, requested_by="model")
+                state.messages.append(
                     ChatMessage(
                         role="tool", tool_name=call.name, tool_call_id=call.call_id, content=result.content()
                     )
                 )
-            if budget_note:
+            if state.budget_note:
                 break
 
-        draft, finalized_by = self._final_answer(messages, notices)
-        response = self._validated(
-            mission_id,
-            question,
-            draft,
-            results,
-            trace,
-            rounds,
-            prior_ids,
-            prior_snippets,
-            extra_notes=[budget_note] if budget_note else [],
-            investigated=model_calls > 0,
-        ).model_copy(update={"notices": _dedupe(notices)})
+    def _conclude(self, state: InvestigationState) -> tuple[AgentResponse, Conversation]:
+        """Final answer, validation, and the response. Keeps the state when no answer was written."""
+        try:
+            draft, finalized_by = self._final_answer(state)
+        except LLMTemporarilyUnavailableError as exc:
+            raise self._interrupted(state, exc, stage="final answer") from exc
+        status: InvestigationStatus = "COMPLETE" if draft is not None else "NO_VALID_ANSWER"
+        response = self._validated(state, draft, status=status)
+        if draft is None and self._pending is not None:
+            self._pending.save(state.investigation_id, state.mission_id, state)
+            response = response.model_copy(update={"resumable": True})
         if finalized_by is not None:  # say which model wrote the text, not only which investigated
             response = response.model_copy(
                 update={"model": f"{response.model} (investigation) + {finalized_by} (final answer)"}
@@ -263,28 +408,74 @@ class InvestigationAgent:
         log.info(
             "analyst answered",
             extra={
-                "mission_id": mission_id,
-                "rounds": rounds,
-                "tools": model_calls,
+                **state.context,
+                "status": response.status,
+                "provider": response.final_answer_provider,
+                "model": response.model,
+                "rounds": state.rounds,
+                "tools": state.tool_calls,
+                "tool_failures": sum(1 for t in state.trace if not t.ok),
+                "evidence": len(response.retrieved_evidence),
                 "findings": len(response.findings),
                 "removed_citations": len(response.removed_citations),
+                "confidence": response.confidence,
                 "provider_notices": len(response.notices),
+                "duration_ms": response.duration_ms,
             },
         )
-        return response, conversation.with_turn(response)
+        return response, state.conversation.with_turn(response)
 
-    # ------------------------------------------------------------------ steps
-    @staticmethod
+    def _interrupted(
+        self, state: InvestigationState, exc: LLMTemporarilyUnavailableError, *, stage: str
+    ) -> InvestigationInterruptedError:
+        """The error for an investigation no model could continue: it carries the work so far."""
+        state.interruption = (
+            f"The {stage} was interrupted because no language model was available. Only the evidence "
+            f"retrieved before the interruption ({state.tool_calls} tool call(s)) is shown; no "
+            "interpretation was written."
+        )
+        partial = self._validated(state, None, status="INTERRUPTED")
+        resumable = self._pending is not None
+        if resumable:
+            assert self._pending is not None
+            self._pending.save(state.investigation_id, state.mission_id, state)
+            partial = partial.model_copy(update={"resumable": True})
+        log.warning(
+            "analyst investigation interrupted",
+            extra={
+                **state.context,
+                "stage": stage,
+                "resumable": resumable,
+                "rounds": state.rounds,
+                "tools": state.tool_calls,
+                "evidence": len(partial.retrieved_evidence),
+                "retry_after_seconds": exc.retry_after,
+                "duration_ms": partial.duration_ms,
+            },
+        )
+        kept = (
+            f" The investigation so far ({state.tool_calls} tool call(s), "
+            f"{len(partial.retrieved_evidence)} stored record(s)) was kept"
+            + (
+                f" as {state.investigation_id}: resume it to write the answer without re-running any tool."
+                if resumable
+                else "."
+            )
+        )
+        return InvestigationInterruptedError(
+            f"{exc}{kept}",
+            investigation_id=state.investigation_id,
+            resumable=resumable,
+            partial=partial.model_dump(mode="json"),
+            retry_after=exc.retry_after,
+            rate_limited=exc.rate_limited,
+        )
+
     def _record(
-        trace: list[ToolExecution],
-        results: list[ToolResult],
-        result: ToolResult,
-        *,
-        round_no: int,
-        requested_by: str,
+        self, state: InvestigationState, result: ToolResult, *, round_no: int, requested_by: str
     ) -> None:
-        results.append(result)
-        trace.append(
+        state.results.append(result)
+        state.trace.append(
             ToolExecution(
                 round=round_no,
                 tool=result.name,
@@ -295,6 +486,18 @@ class InvestigationAgent:
                 duration_ms=result.duration_ms,
                 requested_by="agent" if requested_by == "agent" else "model",
             )
+        )
+        log.info(
+            "analyst tool executed",
+            extra={
+                **state.context,
+                "round": round_no,
+                "tool": result.name,
+                "ok": result.ok,
+                "duration_ms": result.duration_ms,
+                "evidence_count": len(result.evidence_ids),
+                "argument_names": ",".join(sorted(result.arguments)),  # names only: values may be free text
+            },
         )
 
     def _verified_prior(
@@ -338,16 +541,37 @@ class InvestigationAgent:
         )
         return messages
 
-    def _chat(self, notices: list[str], messages: list[ChatMessage], *args: Any, **kwargs: Any) -> ChatReply:
-        """One model request. A provider notice on the reply (e.g. a fallback) is kept for the answer."""
-        reply = self._model.chat(messages, *args, **kwargs)
+    def _chat(
+        self,
+        state: InvestigationState,
+        messages: list[ChatMessage],
+        *args: Any,
+        stage: str,
+        model: ChatModel | None = None,
+        **kwargs: Any,
+    ) -> ChatReply:
+        """One model request, attributed to the provider that answered. A provider notice on the
+        reply (e.g. an automatic fallback) is kept for the answer and logged."""
+        chat_model = model or self._model
+        started = time.perf_counter()
+        reply = chat_model.chat(messages, *args, **kwargs)
+        state.model_calls.append(
+            ModelCall(
+                stage=stage,
+                provider=reply.provider,
+                model=reply.model or chat_model.name,
+                duration_ms=int((time.perf_counter() - started) * 1000),
+            )
+        )
         if reply.notice:
-            notices.append(reply.notice)
+            state.notices.append(reply.notice)
+            log.warning(
+                "analyst llm provider switched",
+                extra={**state.context, "stage": stage, "provider": reply.provider},
+            )
         return reply
 
-    def _final_answer(
-        self, messages: list[ChatMessage], notices: list[str]
-    ) -> tuple[AnswerDraft | None, str | None]:
+    def _final_answer(self, state: InvestigationState) -> tuple[AnswerDraft | None, str | None]:
         """Ask for the structured answer: (draft or None, the finalizer's name if it wrote it).
 
         The provider enforces the JSON schema. The request repeats the investigation messages and
@@ -355,21 +579,25 @@ class InvestigationAgent:
         LAST user message, so an added message would invalidate the cached prompt and re-read the
         whole investigation. (Cloud adapters drop the tools from a structured request themselves.)
         If the provider cannot generate the structured output at all, ``_recover_final_answer``
-        takes over; it never runs a tool.
+        takes over; it never runs a tool. ``LLMTemporarilyUnavailableError`` (no provider left)
+        propagates: the caller keeps the investigation.
         """
-        request = list(messages)
+        request = list(state.messages)
         schema = AnswerDraft.model_json_schema()
         for attempt in range(2):
             try:
-                reply = self._chat(notices, request, self._tools.specs(), response_format=schema)
+                reply = self._chat(
+                    state, request, self._tools.specs(), response_format=schema, stage="final answer"
+                )
             except LLMStructuredOutputError as exc:
-                return self._recover_final_answer(messages, notices, schema, exc)
+                return self._recover_final_answer(state, schema, exc)
             try:
                 return AnswerDraft.model_validate(json.loads(reply.message.content)), None
             except (json.JSONDecodeError, ValidationError) as exc:
                 log.warning(
                     "analyst answer rejected",
                     extra={
+                        **state.context,
                         "attempt": attempt + 1,
                         "error_type": type(exc).__name__,
                         "done_reason": reply.done_reason,
@@ -392,11 +620,7 @@ class InvestigationAgent:
         return None, None
 
     def _recover_final_answer(
-        self,
-        messages: list[ChatMessage],
-        notices: list[str],
-        schema: dict[str, Any],
-        failure: LLMStructuredOutputError,
+        self, state: InvestigationState, schema: dict[str, Any], failure: LLMStructuredOutputError
     ) -> tuple[AnswerDraft | None, str | None]:
         """The provider could not generate the structured answer (e.g. Groq's HTTP 400
         ``json_validate_failed``). The investigation is complete: its messages, tool results and
@@ -412,12 +636,14 @@ class InvestigationAgent:
         reason = f"error code {failure.code}" if failure.code else "structured output failed"
         log.warning(
             "analyst final answer could not be generated; retrying once with a simpler request",
-            extra={"model": primary, "error_code": failure.code},
+            extra={**state.context, "model": primary, "error_code": failure.code},
         )
-        request = [*messages, ChatMessage(role="user", content=SIMPLE_FINAL_INSTRUCTION)]
-        draft, problem = self._finalize_once(self._model, request, notices, schema)
+        request = [*state.messages, ChatMessage(role="user", content=SIMPLE_FINAL_INSTRUCTION)]
+        draft, problem = self._finalize_once(
+            state, self._model, request, schema, "final answer (simpler retry)"
+        )
         if draft is not None:
-            notices.append(
+            state.notices.append(
                 f"{primary} could not generate the structured answer ({reason}); a simpler retry "
                 "from the same evidence succeeded."
             )
@@ -427,88 +653,172 @@ class InvestigationAgent:
         if finalizer is not None and finalizer.name != primary:
             log.warning(
                 "analyst final answer: handing finalization to the fallback model",
-                extra={"model": primary, "finalizer": finalizer.name},
+                extra={**state.context, "model": primary, "finalizer": finalizer.name},
             )
-            draft, problem = self._finalize_once(finalizer, request, notices, schema)
+            draft, problem = self._finalize_once(
+                state, finalizer, request, schema, "final answer (finalizer)"
+            )
             if draft is not None:
-                notices.append(
+                state.notices.append(
                     f"{primary} could not generate the structured answer ({reason}), also on a simpler "
                     f"retry; {finalizer.name} wrote the final answer from the same retrieved evidence. "
                     "No tool was run again."
                 )
                 return draft, finalizer.name
             problems.append(f"{finalizer.name}: {problem}")
-        notices.append(
+        state.notices.append(
             "No language model produced a valid final answer (" + "; ".join(problems) + "). "
             "Nothing was invented: the retrieved evidence is listed in the tool trace."
         )
-        log.warning("analyst final answer failed on every model", extra={"model": primary})
+        log.warning("analyst final answer failed on every model", extra={**state.context, "model": primary})
         return None, None
 
-    @staticmethod
     def _finalize_once(
-        model: ChatModel, request: list[ChatMessage], notices: list[str], schema: dict[str, Any]
+        self,
+        state: InvestigationState,
+        model: ChatModel,
+        request: list[ChatMessage],
+        schema: dict[str, Any],
+        stage: str,
     ) -> tuple[AnswerDraft | None, str]:
         """One structured-answer request WITHOUT tools: (draft, "") or (None, a short reason)."""
         try:
-            reply = model.chat(request, (), response_format=schema)
+            reply = self._chat(state, request, (), response_format=schema, stage=stage, model=model)
         except LLMStructuredOutputError as exc:
             return None, f"error code {exc.code}" if exc.code else "structured output failed"
         except (LLMResponseError, LLMUnavailableError) as exc:
             return None, str(exc)[:200]
-        if reply.notice:
-            notices.append(reply.notice)
         try:
             return AnswerDraft.model_validate(json.loads(reply.message.content)), ""
         except (json.JSONDecodeError, ValidationError) as exc:
             return None, f"the reply was not a valid answer ({type(exc).__name__})"
 
     # ------------------------------------------------------------------ validation
+    def _snippets(self, state: InvestigationState) -> dict[str, EvidenceSnippet]:
+        snippets: dict[str, EvidenceSnippet] = {**state.prior_snippets}
+        for r in state.results:
+            if r.ok:
+                snippets.update(r.snippets)
+        return snippets
+
+    def _reference(
+        self, evidence_id: str, snippets: dict[str, EvidenceSnippet], mission_id: str
+    ) -> EvidenceRef:
+        """The stored facts behind a verified ID. An ID no tool described (e.g. a rule-hit ID listed
+        in an incident row) is described from its stored record, never by the model."""
+        snippet = snippets.get(evidence_id)
+        if snippet is None or snippet.kind not in _EVIDENCE_KINDS:
+            described = self._tools.describe(evidence_id, mission_id)
+            if described is not None:
+                snippet = snippets[evidence_id] = described
+        if snippet is None:
+            return EvidenceRef(
+                evidence_id=evidence_id,
+                kind="RECORD",
+                occurred_at=None,
+                summary="A stored record returned by a tool; its details could not be read back.",
+            )
+        return EvidenceRef(
+            evidence_id=evidence_id,
+            kind=snippet.kind,
+            occurred_at=snippet.occurred_at,
+            summary=snippet.summary,
+            origin=origin_of(snippet.kind),
+            details=dict(snippet.details),
+        )
+
+    @staticmethod
+    def _severity(claimed: Severity, refs: list[EvidenceRef]) -> tuple[Severity, SeverityBasis, list[str]]:
+        """A finding's severity from the stored levels it cites (facts beat the model's opinion)."""
+
+        def top(kind: str) -> Severity | None:
+            names = [str(r.details.get("level")) for r in refs if r.kind == kind and r.details.get("level")]
+            levels = [_SEVERITIES[n] for n in names if n in _SEVERITIES]
+            if not levels:
+                return None
+            best: Severity = max(levels, key=lambda lv: _LEVEL_RANK[lv])
+            return best
+
+        incidents = [r.evidence_id for r in refs if r.kind == "INCIDENT"]
+        incidents += [str(r.details["incident_id"]) for r in refs if r.details.get("incident_id")]
+        if (level := top("INCIDENT")) is not None:
+            return level, "INCIDENT_LEVEL", _dedupe(incidents)
+        if (level := top("RULE_HIT")) is not None:
+            return level, "RULE_HIT_LEVEL", _dedupe(incidents)
+        observed = any(r.kind in ("FRAME", "DETECTION", "NOTIFICATION", "INCIDENT", "RULE_HIT") for r in refs)
+        cap = _MODEL_SEVERITY_CAP["observation" if observed else "telemetry"]
+        severity = claimed if _LEVEL_RANK[claimed] <= _LEVEL_RANK[cap] else cap
+        return severity, "MODEL_ASSESSMENT", _dedupe(incidents)
+
     def _validated(
-        self,
-        mission_id: str,
-        question: str,
-        draft: AnswerDraft | None,
-        results: list[ToolResult],
-        trace: list[ToolExecution],
-        rounds: int,
-        prior_ids: set[str],
-        prior_snippets: dict[str, EvidenceSnippet],
-        extra_notes: list[str],
-        investigated: bool,
+        self, state: InvestigationState, draft: AnswerDraft | None, *, status: InvestigationStatus
     ) -> AgentResponse:
+        mission_id = state.mission_id
+        results = state.results
         ok = [r for r in results if r.ok]
-        allowed = {i for r in ok for i in r.evidence_ids} | prior_ids
-        snippets: dict[str, EvidenceSnippet] = {**prior_snippets}
-        for r in ok:
-            snippets.update(r.snippets)
+        allowed = {i for r in ok for i in r.evidence_ids} | state.prior_ids
+        snippets = self._snippets(state)
         times = {t for r in ok for raw in r.timestamps if (t := _normalise_time(raw))}
         times |= {t for s in snippets.values() if (t := _normalise_time(s.occurred_at))}
         notes: list[str] = []
         stored_limits = _dedupe([lim for r in ok for lim in r.limitations])
+        investigated = state.tool_calls > 0
         if not investigated:
             notes.append(
                 "The model did not request any evidence tool for this question; only the mission "
                 "summary retrieved by AEGIS was available to it."
             )
+        extra_notes = [n for n in (state.budget_note, state.interruption) if n]
+        simulated = self._simulated(results)
+        scope: RecommendationsScope = "NONE"
+        retrieved = self._retrieved(state, snippets)
+        common: dict[str, Any] = {
+            "mission_id": mission_id,
+            "question": state.question,
+            "tools_used": _dedupe([t.tool for t in state.trace]),
+            "tool_trace": state.trace,
+            "model": self._model.name,
+            "rounds": state.rounds,
+            "investigation_id": state.investigation_id,
+            "conversation_id": state.conversation.conversation_id,
+            "simulated": simulated,
+            "retrieved_evidence": retrieved,
+            "model_calls": list(state.model_calls),
+            "notices": _dedupe(state.notices),
+            "final_answer_provider": None
+            if draft is None
+            else next(
+                (
+                    c.provider or c.model
+                    for c in reversed(state.model_calls)
+                    if c.stage.startswith("final answer")
+                ),
+                None,
+            ),
+            "duration_ms": int((time.monotonic() - state.started) * 1000),
+        }
 
         if draft is None:
+            answer = (
+                "The investigation was interrupted before a language model could write an answer, so no "
+                "interpretation is shown. The evidence retrieved so far is listed in the tool trace and "
+                "retrieved_evidence."
+                if status == "INTERRUPTED"
+                else "The language model did not return a valid structured answer, so no interpretation is "
+                "shown. The evidence it retrieved is listed in the tool trace."
+            )
             return AgentResponse(
-                mission_id=mission_id,
-                question=question,
-                answer="The language model did not return a valid structured answer, so no interpretation is "
-                "shown. The evidence it retrieved is listed in the tool trace.",
+                **common,
+                answer=answer,
                 summary="No valid answer from the model.",
                 findings=[],
                 incidents=self._incidents(results, set(), model_only=True),
                 evidence_ids=[],
                 recommendations=[],
-                tools_used=_dedupe([t.tool for t in trace]),
-                tool_trace=trace,
                 limitations=[*notes, *extra_notes, *stored_limits],
                 confidence=0.0,
-                model=self._model.name,
-                rounds=rounds,
+                status=status,
+                confidence_basis=["No interpretation was written, so there is nothing to be confident in."],
             )
 
         removed: list[str] = []
@@ -530,32 +840,32 @@ class InvestigationAgent:
                     "retrieved record and was removed."
                 )
                 when = None
+            refs = [self._reference(i, snippets, mission_id) for i in valid]
             if when is None:  # take the time from the cited evidence
-                when = next(
-                    (t for i in valid if (s := snippets.get(i)) and (t := _normalise_time(s.occurred_at))),
-                    None,
+                when = next((t for r in refs if (t := _normalise_time(r.occurred_at))), None)
+            severity, basis, incident_ids = self._severity(f.severity, refs)
+            if severity != f.severity:
+                why = (
+                    "the level of the stored incident it cites"
+                    if basis == "INCIDENT_LEVEL"
+                    else "the level of the stored rule hit it cites"
+                    if basis == "RULE_HIT_LEVEL"
+                    else "the highest severity its evidence can support without a rule finding"
                 )
-            refs = [
-                EvidenceRef(
-                    evidence_id=i,
-                    kind=snippets[i].kind,
-                    occurred_at=snippets[i].occurred_at,
-                    summary=snippets[i].summary,
+                notes.append(
+                    f"The severity of “{f.title}” was set to {severity} ({why}); the model said {f.severity}."
                 )
-                if i in snippets
-                else EvidenceRef(
-                    evidence_id=i, kind="RECORD", occurred_at=None, summary="Retrieved by a tool."
-                )
-                for i in valid
-            ]
             findings.append(
                 Finding(
                     title=f.title,
                     explanation=self._scrub(f.explanation, allowed, removed),
-                    severity=f.severity,
+                    severity=severity,
                     occurred_at=when,
                     evidence_ids=valid,
                     evidence=refs,
+                    severity_basis=basis,
+                    model_severity=f.severity if severity != f.severity else None,
+                    incident_ids=incident_ids,
                 )
             )
         answer = self._scrub(draft.answer, allowed, removed)
@@ -567,28 +877,117 @@ class InvestigationAgent:
                 f"{', '.join(removed[:10])}."
             )
         cited = _dedupe([i for f in findings for i in f.evidence_ids])
-        if cited_total:
-            confidence = draft.confidence * cited_valid / cited_total
-        else:
-            confidence = min(draft.confidence, 0.5)
+        confidence, basis_notes = self._calibrated(
+            state, draft, findings, cited_total, cited_valid, simulated=simulated
+        )
+        if draft.recommendations:
+            scope = "SIMULATED_EXERCISE" if simulated else "FOR_HUMAN_REVIEW"
+        if scope == "SIMULATED_EXERCISE":
+            notes.append(
+                "The recommendations concern a SIMULATED exercise: they are not operational instructions."
+            )
         model_limits = [f"Model note: {lim}" for lim in draft.limitations]
         return AgentResponse(
-            mission_id=mission_id,
-            question=question,
+            **common,
             answer=answer,
             summary=summary,
             findings=findings,
             incidents=self._incidents(results, set(cited), model_only=not cited),
             evidence_ids=cited,
             recommendations=draft.recommendations,
-            tools_used=_dedupe([t.tool for t in trace]),
-            tool_trace=trace,
             limitations=_dedupe([*notes, *extra_notes, *stored_limits, *model_limits]),
-            confidence=round(max(0.0, min(1.0, confidence)), 2),
-            model=self._model.name,
-            rounds=rounds,
+            confidence=confidence,
             removed_citations=removed,
+            status=status,
+            recommendations_scope=scope,
+            model_confidence=draft.confidence,
+            confidence_label=_label(confidence),
+            confidence_basis=basis_notes,
         )
+
+    def _calibrated(
+        self,
+        state: InvestigationState,
+        draft: AnswerDraft,
+        findings: list[Finding],
+        cited_total: int,
+        cited_valid: int,
+        *,
+        simulated: bool | None,
+    ) -> tuple[float, list[str]]:
+        """The model's confidence, scaled and capped by what the stored evidence can support."""
+        confidence = draft.confidence
+        basis = [f"The model stated {draft.confidence:.2f}."]
+        if cited_total and cited_valid < cited_total:
+            confidence *= cited_valid / cited_total
+            basis.append(
+                f"Scaled by the share of its citations that were retrieved ({cited_valid}/{cited_total})."
+            )
+        caps: list[tuple[float, str]] = []
+        if not cited_total or not findings:
+            caps.append((CAP_NO_FINDINGS, "No finding is backed by retrieved evidence."))
+        if simulated:
+            caps.append(
+                (
+                    CAP_SIMULATED,
+                    "The mission is simulated and its perception is text-based (no computer vision): "
+                    "conclusions about real-world events cannot be stronger than that.",
+                )
+            )
+        if findings and all(all(r.kind in ("TELEMETRY", "MISSION") for r in f.evidence) for f in findings):
+            caps.append(
+                (
+                    CAP_TELEMETRY_ONLY,
+                    "The findings rest only on telemetry or mission metadata, which cannot "
+                    "show what was observed.",
+                )
+            )
+        failed = {t.tool for t in state.trace if not t.ok} - {t.tool for t in state.trace if t.ok}
+        if state.budget_note or state.interruption or failed:
+            caps.append(
+                (
+                    CAP_INCOMPLETE,
+                    "The investigation was incomplete (tool budget reached, interrupted, or a "
+                    "tool call failed and was not recovered).",
+                )
+            )
+        if state.tool_calls == 0:
+            caps.append((CAP_NOT_INVESTIGATED, "The model requested no evidence tool."))
+        if draft.limitations:
+            ceiling = max(CAP_LIMITATION_FLOOR, 0.9 - CAP_LIMITATION_STEP * len(draft.limitations))
+            caps.append((ceiling, f"The model itself listed {len(draft.limitations)} limitation(s)."))
+        for cap, why in caps:
+            if confidence > cap:
+                confidence = cap
+                basis.append(f"Capped at {cap:.2f}: {why}")
+        return round(max(0.0, min(1.0, confidence)), 2), basis
+
+    @staticmethod
+    def _simulated(results: list[ToolResult]) -> bool | None:
+        """The mission's stored ``simulated`` flag, from the context the agent retrieved itself."""
+        for r in results:
+            mission = r.data.get("mission") if r.ok else None
+            if isinstance(mission, dict) and "simulated" in mission:
+                provenance = r.data.get("provenance") or {}
+                return bool(mission["simulated"]) or bool(provenance.get("simulated_perception"))
+        return None
+
+    @staticmethod
+    def _retrieved(state: InvestigationState, snippets: dict[str, EvidenceSnippet]) -> list[EvidenceRef]:
+        """Every stored record the tools described, in retrieval order (bounded)."""
+        refs = [
+            EvidenceRef(
+                evidence_id=s.evidence_id,
+                kind=s.kind,
+                occurred_at=s.occurred_at,
+                summary=s.summary,
+                origin=origin_of(s.kind),
+                details=dict(s.details),
+            )
+            for s in snippets.values()
+            if s.kind in _EVIDENCE_KINDS
+        ]
+        return refs[-MAX_RETRIEVED_EVIDENCE:]
 
     def _scrub(self, text: str, allowed: set[str], removed: list[str]) -> str:
         """Replace ID-like tokens in model text that are not in the retrieved evidence."""

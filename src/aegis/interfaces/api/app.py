@@ -5,8 +5,12 @@ Run:  aegis-api
 
 The API exposes the existing application services (``MissionIngestion``,
 ``MissionQueries``, ``EvidenceService``, ``MissionAnalysis``) built by ``bootstrap``.
-It holds no business rules. The database is ``AEGIS_DATABASE_PATH``, the same file the
-dashboard uses. The API is NOT authenticated; keep it on localhost.
+It holds no business rules. The database is the configured store (Turso in production, or
+``AEGIS_DATABASE_PATH``), the same one the dashboard uses.
+
+Authentication: with ``AEGIS_API_KEY`` set, every route except health needs
+``Authorization: Bearer <key>`` (see ``security``). Without it the API is unauthenticated and
+meant for localhost only; AEGIS_ENV=production on a non-loopback host refuses to start then.
 """
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from aegis.application.analyst.recovery import PendingInvestigations
 from aegis.bootstrap.container import build_video_intelligence
 from aegis.core.config import Settings
 from aegis.core.exceptions import ConfigurationError
@@ -35,6 +40,7 @@ from aegis.interfaces.api.routers import (
     telemetry,
 )
 from aegis.interfaces.api.routers.health import API_VERSION
+from aegis.interfaces.api.security import ApiKeys, RateLimiter, security_middleware
 
 log = logging.getLogger(__name__)
 
@@ -67,10 +73,14 @@ correlation); no language model and no computer vision are involved. Stored resu
 as incidents, dossiers, frame evidence, a derived event timeline and an evidence-ID resolver.
 Every record has a stable evidence ID and every response states its provenance and limitations.
 
-**Security.** There is no authentication. Run on localhost only. The one evidence write,
-`POST /missions/{mission_id}/analysis`, exists only when the API is bound to a loopback
-address and refuses clients that are not on this machine (`LOCALHOST_ONLY`). The AI analyst
-routes follow the same rule.
+**Security.** With `AEGIS_API_KEY` set (required in production on a public address), every
+endpoint except `/health` and `/health/live` needs `Authorization: Bearer <key>` (`401
+UNAUTHORIZED` otherwise). The operator key may do everything; the optional `AEGIS_API_READ_KEY`
+may only read (`403 FORBIDDEN` on writes). Requests are rate limited per key, analyst questions
+more strictly (`429 RATE_LIMITED`, with `Retry-After`). AEGIS is single-tenant: a key is not
+limited to particular missions. Without a key the API is for localhost only: the analysis write
+and the AI analyst then exist only on a loopback-bound API and refuse other machines
+(`LOCALHOST_ONLY`).
 
 **AI analyst.** `POST /missions/{mission_id}/analyst/questions` sends the question to the
 configured language model (Ollama or Groq, native tool calling). The model chooses read-only evidence
@@ -136,17 +146,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                  "(AEGIS_DATABASE_BACKEND=turso with its credentials, or AEGIS_DATABASE_PATH "
                                  "set to a file on a persistent disk); refusing to run the API on an "
                                  "in-memory database.")
+    loopback = is_loopback(settings.api_host)
+    if settings.environment == "production" and not loopback and not settings.api_auth_enabled:
+        raise ConfigurationError("AEGIS_ENV=production on a non-loopback AEGIS_API_HOST requires "
+                                 "AEGIS_API_KEY; refusing to serve mission data and writes without "
+                                 "authentication.")
     configure_logging(settings.log_level)
 
     app = FastAPI(title="AEGIS API", version=API_VERSION, description=DESCRIPTION, openapi_tags=TAGS,
                   lifespan=lifespan)
     app.state.settings = settings
     app.state.store = None
+    # Interrupted investigations, kept for resumption without re-running tools (process-local).
+    app.state.pending_investigations = PendingInvestigations()
+    keys = ApiKeys(settings.api_key, settings.api_read_key)
 
-    if settings.api_cors_origins:          # no CORS headers at all unless origins are listed
-        app.add_middleware(CORSMiddleware, allow_origins=list(settings.api_cors_origins),
-                           allow_methods=["GET", "POST"], allow_headers=["Content-Type", REQUEST_ID_HEADER],
-                           expose_headers=[REQUEST_ID_HEADER], allow_credentials=False)
+    # Middleware runs outermost-last-added: CORS (outermost, so even 401/429 carry CORS headers and
+    # preflights are answered first), then the request ID, then authentication/rate limits/headers.
+    app.middleware("http")(security_middleware(settings, keys, RateLimiter()))
 
     @app.middleware("http")
     async def request_id(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
@@ -155,17 +172,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers[REQUEST_ID_HEADER] = request.state.request_id
         return response
 
+    if settings.api_cors_origins:          # no CORS headers at all unless origins are listed
+        app.add_middleware(CORSMiddleware, allow_origins=list(settings.api_cors_origins),
+                           allow_methods=["GET", "POST"],
+                           allow_headers=["Authorization", "Content-Type", REQUEST_ID_HEADER],
+                           expose_headers=[REQUEST_ID_HEADER, "Retry-After"], allow_credentials=False)
+
     register_error_handlers(app)
     for router in (health.router, missions.router, frames.router, telemetry.router, analysis.router,
                    incidents.router, evidence.router):
         app.include_router(router, prefix=API_PREFIX)
-    # D8: the unauthenticated analysis write exists only on a loopback-bound API.
-    if is_loopback(settings.api_host):
+    # D8: without authentication the analysis write and the analyst (which spends LLM compute) exist
+    # only on a loopback-bound API; with it they need the operator key (require_trusted_caller).
+    if loopback or settings.api_auth_enabled:
         app.include_router(analysis.write_router, prefix=API_PREFIX)
-        app.include_router(analyst.router, prefix=API_PREFIX)        # spends LLM compute: never public
+        app.include_router(analyst.router, prefix=API_PREFIX)
     else:
-        log.warning("AEGIS_API_HOST is not a loopback address: the analysis write and AI analyst "
-                    "endpoints are disabled")
+        log.warning("AEGIS_API_HOST is not a loopback address and AEGIS_API_KEY is not set: the analysis "
+                    "write and AI analyst endpoints are disabled")
+    log.info("AEGIS API security", extra={"authentication": settings.api_auth_enabled,
+                                          "read_only_key": settings.api_read_key is not None,
+                                          "loopback": loopback,
+                                          "cors_origins": len(settings.api_cors_origins)})
     return app
 
 

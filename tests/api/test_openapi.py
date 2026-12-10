@@ -39,9 +39,11 @@ ENDPOINTS = {
     ("GET", "/api/v1/missions/{mission_id}/events"),
     ("GET", "/api/v1/frames/{frame_id}/evidence"),
     ("GET", "/api/v1/evidence/{evidence_id}"),
-    # The AI analyst (both routes exist only on a loopback-bound API)
+    # The AI analyst (operator key; without authentication only on a loopback-bound API)
     ("GET", "/api/v1/analyst/status"),
     ("POST", "/api/v1/missions/{mission_id}/analyst/questions"),
+    # Hardening 2026-12-10: write the answer of an interrupted investigation without re-running tools
+    ("POST", "/api/v1/missions/{mission_id}/analyst/investigations/{investigation_id}/resume"),
 }
 
 
@@ -91,9 +93,16 @@ def test_operations_that_take_input_document_422(spec: dict[str, Any]) -> None:
             assert "422" in op["responses"], (method, path)
 
 
-def test_no_authentication_is_claimed(spec: dict[str, Any]) -> None:
-    assert "securitySchemes" not in spec.get("components", {}) and "security" not in spec
-    assert "no authentication" in spec["info"]["description"].lower()
+def test_authentication_is_described_as_implemented(spec: dict[str, Any]) -> None:
+    """Hardening 2026-12-10: API-key authentication now exists (``AEGIS_API_KEY``), optional for a
+    loopback-bound development API. The description must say exactly that: no OpenAPI security
+    requirement is declared globally (health stays public), and nothing more is claimed."""
+    assert "security" not in spec
+    description = spec["info"]["description"]
+    for claim in ("AEGIS_API_KEY", "Authorization: Bearer", "AEGIS_API_READ_KEY", "429 RATE_LIMITED",
+                  "single-tenant", "/health"):
+        assert claim in description, claim
+    assert "oauth" not in description.lower() and "login" not in description.lower()
 
 
 def test_event_times_are_documented_as_site_local(spec: dict[str, Any]) -> None:
@@ -135,7 +144,11 @@ def test_collection_metadata(collection: dict[str, Any]) -> None:
     assert collection["info"]["schema"].endswith("/v2.1.0/collection.json")
     variables = {v["key"]: v["value"] for v in collection["variable"]}
     assert variables["base_url"] == "http://127.0.0.1:8000" and variables["mission_id"] == "AEGIS-DEMO-001"
-    assert "auth" not in collection                                     # no pretend authentication
+    # Hardening 2026-12-10: API-key authentication exists, so the collection sends the key from a
+    # variable. The committed value must stay empty: a key is entered in Postman, never committed.
+    assert collection["auth"] == {"type": "bearer",
+                                  "bearer": [{"key": "token", "value": "{{api_key}}", "type": "string"}]}
+    assert variables["api_key"] == ""
 
 
 def test_every_collection_request_is_a_real_operation(collection: dict[str, Any],

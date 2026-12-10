@@ -1,19 +1,39 @@
 """Structured analyst answers, the tool trace, and the follow-up conversation.
 
-Two kinds of content are kept apart:
-- STORED FACTS: ``EvidenceRef`` entries, ``incidents`` and the tool trace come from tool
-  results (database records), never from the model;
-- INTERPRETATION: ``answer``, ``summary``, finding explanations and recommendations are
-  written by the language model and are validated against the retrieved evidence.
+Five kinds of content are kept apart and labelled:
+1. STORED RECORDS: missions, frames, telemetry (``EvidenceRef.origin == "STORED_RECORD"``);
+2. AUTOMATED ANALYSIS: detections read from frame text, rule hits, incidents and notifications
+   produced by AEGIS's deterministic pipeline (``origin == "AUTOMATED_ANALYSIS"``);
+3. MODEL INTERPRETATION: ``answer``, ``summary`` and finding explanations, written by the language
+   model and validated against the retrieved evidence;
+4. RECOMMENDATIONS: written by the model; ``recommendations_scope`` says whether they belong to a
+   simulated exercise or are suggestions for human review (never automatic actions);
+5. MISSING OR CONTRADICTORY EVIDENCE: ``limitations``.
+``EvidenceRef`` entries, ``incidents`` and the tool trace come from tool results (database
+records), never from the model.
 """
 
 from __future__ import annotations
 
+import uuid
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 Severity = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+EvidenceOrigin = Literal["STORED_RECORD", "AUTOMATED_ANALYSIS"]
+SeverityBasis = Literal["INCIDENT_LEVEL", "RULE_HIT_LEVEL", "MODEL_ASSESSMENT"]
+InvestigationStatus = Literal["COMPLETE", "NO_VALID_ANSWER", "INTERRUPTED"]
+ConfidenceLabel = Literal["NONE", "LOW", "MODERATE", "HIGH"]
+RecommendationsScope = Literal["SIMULATED_EXERCISE", "FOR_HUMAN_REVIEW", "NONE"]
+# Evidence kinds produced by the deterministic analysis pipeline, not recorded by the drone.
+AUTOMATED_KINDS = frozenset({"DETECTION", "RULE_HIT", "INCIDENT", "NOTIFICATION"})
+
+
+def origin_of(kind: str) -> EvidenceOrigin:
+    return "AUTOMATED_ANALYSIS" if kind in AUTOMATED_KINDS else "STORED_RECORD"
+
+
 MAX_FINDINGS = 6
 MAX_RECOMMENDATIONS = 6
 
@@ -44,21 +64,42 @@ class AnswerDraft(_Model):
 
 # ---------------------------------------------------------------- what the agent returns
 class EvidenceRef(_Model):
-    """A stored fact behind a cited ID, as retrieved by a tool (not written by the model)."""
+    """A stored fact behind a cited ID, as retrieved by a tool (not written by the model).
+
+    ``occurred_at`` is site-local time without a UTC offset, as stored. ``details`` holds the
+    structured stored values (for telemetry: position, altitude, battery, speed, heading, the
+    fields not recorded, and the correlation to a frame); absent values are never filled in.
+    """
 
     evidence_id: str
     kind: str
     occurred_at: str | None
     summary: str
+    origin: EvidenceOrigin = "STORED_RECORD"
+    details: dict[str, Any] = Field(default_factory=dict)
 
 
 class Finding(_Model):
     title: str
     explanation: str  # model interpretation
+    # Set from the stored incident or rule-hit level when the finding cites one; otherwise the
+    # model's assessment, capped (see ``severity_basis``). ``model_severity``: what the model said.
     severity: Severity
     occurred_at: str | None  # verified against retrieved timestamps, else None
     evidence_ids: list[str]  # every ID verified to exist in the retrieved evidence
     evidence: list[EvidenceRef]  # the stored facts behind those IDs
+    severity_basis: SeverityBasis = "MODEL_ASSESSMENT"
+    model_severity: Severity | None = None
+    incident_ids: list[str] = Field(default_factory=list)  # stored incidents this finding is about
+
+
+class ModelCall(_Model):
+    """One language-model request: which provider and model answered (provider attribution)."""
+
+    stage: str  # "round 1", "final answer", "final answer (simpler retry)", "final answer (finalizer)"
+    provider: str | None  # "groq", "gemini", "ollama"; None when the adapter does not say
+    model: str
+    duration_ms: int = 0
 
 
 class ToolExecution(_Model):
@@ -92,6 +133,24 @@ class AgentResponse(_Model):
     # Gemini." Operational notes from the model provider layer; never evidence or interpretation.
     notices: list[str] = Field(default_factory=list)
     generated_by: str = "language model (interpretation) over stored AEGIS evidence (facts)"
+    # ---- investigation state and provenance
+    investigation_id: str = ""
+    conversation_id: str | None = None
+    status: InvestigationStatus = "COMPLETE"
+    # True: the investigation is kept, and its final answer can be written again from the same
+    # evidence without re-running any tool (POST .../analyst/investigations/{id}/resume).
+    resumable: bool = False
+    simulated: bool | None = None  # the mission's stored ``simulated`` flag
+    recommendations_scope: RecommendationsScope = "NONE"
+    # ---- confidence: the model's own number, then AEGIS's deterministic caps (each explained)
+    model_confidence: float | None = None
+    confidence_label: ConfidenceLabel = "NONE"
+    confidence_basis: list[str] = Field(default_factory=list)
+    # ---- every stored record retrieved, kept even when no valid answer was written
+    retrieved_evidence: list[EvidenceRef] = Field(default_factory=list)
+    model_calls: list[ModelCall] = Field(default_factory=list)
+    final_answer_provider: str | None = None
+    duration_ms: int = 0
 
 
 # ---------------------------------------------------------------- follow-up context
@@ -106,6 +165,9 @@ class Conversation(_Model):
     """Follow-up context for one mission. Cited IDs are re-verified on every turn."""
 
     mission_id: str
+    conversation_id: str = Field(
+        default_factory=lambda: uuid.uuid4().hex, max_length=64, pattern=r"^[A-Za-z0-9_-]{1,64}$"
+    )
     turns: list[ConversationTurn] = Field(default_factory=list, max_length=20)
 
     def with_turn(self, response: AgentResponse, keep: int = 6) -> Conversation:
@@ -123,4 +185,8 @@ class Conversation(_Model):
             ],
             evidence_ids=response.evidence_ids,
         )
-        return Conversation(mission_id=self.mission_id, turns=[*self.turns, turn][-keep:])
+        return Conversation(
+            mission_id=self.mission_id,
+            conversation_id=self.conversation_id,
+            turns=[*self.turns, turn][-keep:],
+        )

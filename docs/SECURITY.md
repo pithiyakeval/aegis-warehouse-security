@@ -14,9 +14,9 @@ work must follow.
 | Output escaping | Every dynamic value rendered as HTML in the dashboard goes through `html.escape` (`components/cards.esc`) |
 | SQL | Parameterised queries only. No string-built SQL from user input |
 | Concurrency | One SQLite connection per repository, guarded by an `RLock`; writes are transactional |
-| Secrets | One optional secret: `AEGIS_OLLAMA_API_KEY`, for a hosted model endpoint. Read from the environment only, hidden from `repr`, shown as "set (hidden)" in the dashboard, never logged or returned. `.env*` files are git-ignored |
-| Authentication / roles | **Not implemented.** Anyone who can open the dashboard or reach the API can use every control and endpoint |
-| HTTP API | FastAPI on `127.0.0.1:8000` by default. Unauthenticated. Mission create/lifecycle and correlation writes, plus a localhost-only mission analysis and AI analyst; read-only evidence. No delete, no frame/telemetry upload, no review writes. See [HTTP API](#http-api) |
+| Secrets | Model keys (`AEGIS_OLLAMA_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`), the Turso token (`TURSO_AUTH_TOKEN`) and the API keys (`AEGIS_API_KEY`, `AEGIS_API_READ_KEY`). Read from the environment only, hidden from `repr`, shown as "set (hidden)" in the dashboard, never logged or returned. `.env*` files are git-ignored |
+| Authentication / roles | **API:** bearer API keys, an operator key (`AEGIS_API_KEY`, every operation) and an optional read-only key (`AEGIS_API_READ_KEY`, GET/HEAD). Required by `AEGIS_ENV=production` on a non-loopback host. Single-tenant: no per-mission permissions, no user identities. **Dashboard:** no login; anyone who can open it can use every control |
+| HTTP API | FastAPI on `127.0.0.1:8000` by default. Mission create/lifecycle and correlation writes, the mission analysis and the AI analyst (operator key, or localhost without keys); read-only evidence. No delete, no frame/telemetry upload, no review writes. See [HTTP API](#http-api) |
 | Audit log | Mission-incident review changes (status, assignment, notes) are stored with an append-only audit trail (`incident_audit`, cited as `AUD-n`). The actor is a typed name, **not an authenticated identity**. The scripted-day replay's review state is session-local |
 | Persistence | With `AEGIS_DATABASE_PATH` set to a file: observations, missions, frames, telemetry, mission analyses (incidents, notifications, rule-hit basis) and reviews. The scripted-day replay's incidents are in memory |
 | Database upgrades | Before a file database is migrated, a verified backup is written next to it (`*.pre-v<N>-*.backup.db`); without one the upgrade is refused. Backups hold the same data as the database: protect and delete them like it. They are git-ignored |
@@ -29,10 +29,30 @@ work must follow.
 
 What the REST API (`interfaces/api`, [API.md](API.md)) does today:
 
-- **No authentication or authorisation.** It does not pretend to have any: no
-  security scheme is declared in OpenAPI. It binds to `127.0.0.1` by default
-  (`AEGIS_API_HOST`). Binding it to another interface exposes every endpoint,
-  including writes, to anyone who can reach the port.
+- **API-key authentication (`interfaces/api/security.py`).** With `AEGIS_API_KEY` set, every
+  route except `/api/v1/health` and `/api/v1/health/live` needs `Authorization: Bearer <key>`;
+  otherwise `401 UNAUTHORIZED` (with `WWW-Authenticate: Bearer`). Keys are at least 32
+  characters, compared in constant time, and never logged: logs and rate-limit buckets use a
+  12-hex-character SHA-256 fingerprint. `AEGIS_API_READ_KEY` (optional, must differ) may only
+  use GET/HEAD; other methods get `403 FORBIDDEN`. Mission analysis and the AI analyst need
+  the operator key.
+- **Production refuses to run without it.** `AEGIS_ENV=production` with a non-loopback
+  `AEGIS_API_HOST` and no `AEGIS_API_KEY` stops at start-up. Without keys (development) the API
+  is unauthenticated: keep it on `127.0.0.1` (the default); binding it elsewhere exposes the
+  mission create/lifecycle writes to anyone who can reach the port.
+- **Authorization is per role, not per mission.** AEGIS is single-tenant: a valid key may read
+  every mission. No security scheme is declared in OpenAPI (the description states the
+  scheme), so Swagger UI's "Try it out" sends no key.
+- **Rate limits (when keys are set).** Per key, a sliding 60-second window:
+  `AEGIS_API_RATE_LIMIT_PER_MINUTE` (default 120) for all requests and
+  `AEGIS_API_ANALYST_RATE_LIMIT_PER_MINUTE` (default 6) for analyst questions; 20 failed
+  authentications per minute per client address. Over a limit: `429 RATE_LIMITED` with
+  `Retry-After`. The limits are process-local (one instance, one limiter). Behind Render's
+  proxy the client address is the proxy's, so the failed-authentication limit is shared by
+  all unauthenticated callers; it never blocks a valid key.
+- **Security headers.** `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, a `default-src 'none'` Content-Security-Policy and
+  `Cache-Control: no-store` on API responses (not on `/docs`), and HSTS in production.
 - **CORS is off** unless `AEGIS_API_CORS_ORIGINS` lists exact origins. `*` is refused,
   credentials are not allowed, and only GET and POST are permitted.
 - **Validated input.** Mission and frame IDs must match a strict pattern (no `/`,
@@ -46,13 +66,13 @@ What the REST API (`interfaces/api`, [API.md](API.md)) does today:
   and rejected input are not returned. Unexpected failures are logged with the
   `X-Request-ID`, which is the only detail the client receives. `/health` reports
   whether the database is available and persistent, never where it is.
-- **One evidence write, localhost only (D8).** `POST /missions/{id}/analysis` runs the
-  deterministic analysis. It is mounted only when the bind address (`AEGIS_API_HOST`, or
-  `aegis-api --host`) is a loopback address, and it refuses every client whose socket address is
-  not loopback (`403 LOCALHOST_ONLY`). It is idempotent and never replaces a stored analysis.
-  The check trusts the TCP client address: a reverse proxy or port forward **on the same
-  machine** makes remote clients look local, so do not put one in front of the API before
-  authentication exists. Review changes have no API endpoint.
+- **One evidence write (D8).** `POST /missions/{id}/analysis` runs the deterministic analysis.
+  With API keys it needs the operator key. Without keys it is mounted only when the bind
+  address (`AEGIS_API_HOST`, or `aegis-api --host`) is a loopback address, and it refuses every
+  client whose socket address is not loopback (`403 LOCALHOST_ONLY`); that check trusts the TCP
+  client address, so a reverse proxy or port forward **on the same machine** makes remote
+  clients look local. It is idempotent and never replaces a stored analysis. Review changes
+  have no API endpoint.
 - **Evidence reads are read-only and honest.** Evidence IDs are validated against a strict
   pattern and resolved by exact match; an ID with two stored readings is reported as
   ambiguous, never guessed, and session IDs (`OBS-n`, `INC-n`) are never served as evidence.
@@ -61,11 +81,10 @@ What the REST API (`interfaces/api`, [API.md](API.md)) does today:
 - **No destructive endpoints.** There is no delete. The simulated demo mission is
   removed only by the CLI (`scripts/load_demo_mission.py --reset`), which refuses
   real missions.
-- **Not implemented, required before any network exposure:** authentication
-  (e.g. OIDC or API keys from a secret store, never hardcoded), role checks in the
-  application use cases (planned roles below), rate limiting, TLS via a reverse
-  proxy, an audit log of API writes (who, what, when), and request size limits at
-  the proxy.
+- **Not implemented:** user identities (OIDC) and per-mission authorization, role checks in
+  the application use cases (planned roles below), an audit log of API writes (who, what,
+  when), a shared (multi-instance) rate limiter, and request size limits. TLS is terminated by
+  the hosting platform (Render) and is not configured by AEGIS.
 
 ## AI analyst (language model)
 
@@ -87,8 +106,9 @@ How the rules below are applied to the one language-model feature
   (data). A crafted description could still mislead the model's wording; it cannot widen the
   tools, reach other missions, or get an unverified ID shown. This residual risk is why model
   text is labelled as interpretation.
-- **Exposure.** The API routes exist only on a loopback-bound API and answer only local
-  clients. A deployed dashboard has no login: anyone with its URL can ask questions, which
+- **Exposure.** The API routes need the operator key (and are rate limited per key); without
+  keys they exist only on a loopback-bound API and answer only local clients. A deployed
+  dashboard has no login: anyone with its URL can ask questions, which
   spends model tokens. Never expose a local Ollama (port 11434) to the internet; use a hosted
   endpoint with an API key instead (docs/DEPLOYMENT.md).
 - **Provider keys.** `AEGIS_OLLAMA_API_KEY`, `GROQ_API_KEY` and `GEMINI_API_KEY` come only from the environment.

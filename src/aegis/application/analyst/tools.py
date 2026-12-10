@@ -7,12 +7,16 @@ timestamps and provenance. There is no SQL, no write and no arbitrary function: 
 can call only the names in ``TOOL_SPECS``.
 
 Every tool is scoped to the mission under investigation: the mission ID is injected by the
-agent, never chosen by the model, and IDs from another mission are refused.
+agent, never chosen by the model, and IDs from another mission are refused. No tool takes a
+``mission_id`` argument. A model that sends one anyway (a common habit) is tolerated only when
+it names the mission under investigation; it is then dropped before validation. Any other
+mission ID is refused with an explanation, so the scope can never be widened by an argument.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from collections.abc import Callable, Iterable
@@ -27,6 +31,7 @@ from aegis.application.video_queries import FrameView, MissionQueries
 from aegis.core.exceptions import (
     AegisError,
     AmbiguousEvidenceIdError,
+    DatabaseUnavailableError,
     EvidenceNotFoundError,
     MissionNotFoundError,
     SessionScopedEvidenceError,
@@ -38,7 +43,15 @@ from aegis.domain.observations import OBJECT_LABELS
 from aegis.domain.security_rules.entities import Level
 from aegis.domain.telemetry import TelemetryRecord
 
+log = logging.getLogger(__name__)
+
 MAX_SEARCH_RESULTS = 10
+MAX_ARGUMENT_CHARS = 200  # a failed call's arguments are echoed in the trace, clipped to this
+SCOPE_ARGUMENT = "mission_id"
+TIME_BASIS = "site-local (no UTC offset)"
+TELEMETRY_SCOPE = (
+    "Telemetry records where the drone was and its state; it does not identify any person or vehicle."
+)
 CATEGORY_WORDS = frozenset({"person", "people", "vehicle", "animal"})
 MAX_TIMELINE_EVENTS = 25
 MAX_DOSSIER_FRAMES = 10
@@ -139,6 +152,17 @@ class SearchTelemetryArgs(_TimeWindow):
     )
     limit: int = Field(default=MAX_SEARCH_RESULTS, ge=1, le=MAX_SEARCH_RESULTS)
 
+    @model_validator(mode="after")
+    def _one_kind_of_window(self) -> SearchTelemetryArgs:
+        if self.around_time is not None:
+            if self.around_time.tzinfo is not None:
+                raise ValueError("around_time is site-local: give it without a UTC offset")
+            if self.start_time is not None or self.end_time is not None:
+                raise ValueError(
+                    "give either around_time (with window_seconds) or start_time/end_time, not both"
+                )
+        return self
+
 
 class TimelineArgs(_TimeWindow):
     kinds: list[EventKind] | None = Field(
@@ -175,12 +199,18 @@ class IncidentIdArgs(_Args):
 # ---------------------------------------------------------------- results
 @dataclass(frozen=True)
 class EvidenceSnippet:
-    """A stored fact about one evidence ID, as retrieved by a tool (never generated)."""
+    """A stored fact about one evidence ID, as retrieved by a tool (never generated).
+
+    ``details`` holds the structured stored values behind ``summary`` (e.g. a telemetry record's
+    battery, altitude and correlation to a frame). A value the record does not hold is absent
+    or None and is listed as missing; it is never filled in.
+    """
 
     evidence_id: str
     kind: str
     occurred_at: str | None
     summary: str
+    details: dict[str, Any] = field(default_factory=dict, compare=False)
 
 
 @dataclass
@@ -233,8 +263,185 @@ def _telemetry(t: TelemetryRecord) -> dict[str, Any]:
         "latitude": t.latitude,
         "longitude": t.longitude,
         "speed_mps": t.speed_mps,
+        "heading_deg": t.heading_deg,
         "missing_fields": list(t.missing_fields),
     }
+
+
+def _telemetry_row(record: dict[str, Any]) -> dict[str, Any]:
+    """A stored telemetry record (as the evidence resolver returns it) in the tools' row shape."""
+    sensors = ("battery_pct", "altitude_m", "latitude", "longitude", "speed_mps", "heading_deg")
+    return {
+        "telemetry_id": record.get("telemetry_id"),
+        "timestamp": record.get("timestamp"),
+        "location": record.get("location_id"),
+        **{k: record.get(k) for k in sensors},
+        "missing_fields": [k for k in sensors if record.get(k) is None],
+    }
+
+
+def _number(value: Any, unit: str) -> str:
+    """A stored number as stored (31.45 stays 31.45; nothing is rounded away)."""
+    return f"{float(value):g}{unit}"
+
+
+def _relation(link: dict[str, Any]) -> str:
+    """How a telemetry record relates in time to the frame it was matched to (stored values only)."""
+    quality = str(link.get("quality") or "UNKNOWN")
+    if quality == "MISSING" or link.get("telemetry_id") is None:
+        return "no telemetry was recorded close enough to the frame (MISSING)"
+    offset = link.get("offset_seconds")
+    if offset is None:
+        when = "time offset not recorded"
+    elif float(offset) == 0:
+        when = "recorded at the frame's time"
+    else:
+        when = f"recorded {abs(float(offset)):g} s {'before' if float(offset) < 0 else 'after'} the frame"
+    text = f"{quality}: {when}"
+    if link.get("location_conflict"):
+        text += "; the frame and the telemetry name DIFFERENT zones"
+    return text
+
+
+def telemetry_snippet(
+    row: dict[str, Any],
+    *,
+    mission_id: str | None = None,
+    frame_id: str | None = None,
+    link: dict[str, Any] | None = None,
+    data_origin: str | None = None,
+) -> EvidenceSnippet:
+    """A factual description of one stored telemetry record, optionally with its frame match.
+
+    Only stored values are used; every sensor value the record lacks is named as not recorded.
+    """
+    # field -> (label, unit)
+    labels: dict[str, tuple[str, str]] = {
+        "altitude_m": ("altitude", " m"),
+        "battery_pct": ("battery", "%"),
+        "speed_mps": ("speed", " m/s"),
+        "heading_deg": ("heading", " deg"),
+    }
+    parts = [
+        f"{label} {_number(row[key], unit)}"
+        for key, (label, unit) in labels.items()
+        if row.get(key) is not None
+    ]
+    if row.get("latitude") is not None and row.get("longitude") is not None:
+        parts.append(f"position {float(row['latitude'])}, {float(row['longitude'])}")  # full stored precision
+    missing = [labels[k][0] if k in labels else k for k in row.get("missing_fields") or []]
+    missing = list(dict.fromkeys("position" if m in ("latitude", "longitude") else m for m in missing))
+    where = f"over {row['location']}" if row.get("location") else "zone not reported"
+    text = f"Drone telemetry at {row.get('timestamp')} (site-local), {where}"
+    text += f": {', '.join(parts)}." if parts else ": no sensor values recorded."
+    if missing:
+        text += f" Not recorded: {', '.join(missing)}."
+    correlation = None
+    if link is not None and frame_id is not None:
+        correlation = {
+            "frame_id": frame_id,
+            "quality": link.get("quality"),
+            "offset_seconds": link.get("offset_seconds"),
+            "location_conflict": bool(link.get("location_conflict")),
+        }
+        text += f" Matched to frame {frame_id} ({_relation(link)})."
+    if data_origin:
+        text += f" Data origin: {data_origin}."
+    text += " " + TELEMETRY_SCOPE
+    details = {
+        "telemetry_id": row.get("telemetry_id"),
+        "mission_id": mission_id,
+        "timestamp": row.get("timestamp"),
+        "time_basis": TIME_BASIS,
+        "location": row.get("location"),
+        "latitude": row.get("latitude"),
+        "longitude": row.get("longitude"),
+        "altitude_m": row.get("altitude_m"),
+        "battery_pct": row.get("battery_pct"),
+        "speed_mps": row.get("speed_mps"),
+        "heading_deg": row.get("heading_deg"),
+        "missing_fields": list(row.get("missing_fields") or []),
+        "correlation": correlation,
+        "data_origin": data_origin,
+        "source": "stored telemetry record",
+    }
+    return EvidenceSnippet(str(row.get("telemetry_id")), "TELEMETRY", row.get("timestamp"), text, details)
+
+
+def _snippet_of(
+    t: TelemetryRecord, *, frame_id: str | None = None, link: dict[str, Any] | None = None
+) -> EvidenceSnippet:
+    origin = t.metadata.get("data_origin")
+    return telemetry_snippet(
+        _telemetry(t),
+        mission_id=t.mission_id,
+        frame_id=frame_id,
+        link=link,
+        data_origin=str(origin) if origin else None,
+    )
+
+
+def _level_name(value: Any) -> str:
+    """A stored level as its name: records hold the number (3), tool rows the name ("HIGH")."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            return Level(value).name
+        except ValueError:
+            return str(value)
+    return str(value)
+
+
+def _hit_snippet(h: dict[str, Any]) -> EvidenceSnippet:
+    level = _level_name(h.get("level"))
+    rule = f"rule {h.get('rule_id')}" + (f" ({h['rule']})" if h.get("rule") else "")
+    text = f"{level} {rule}: {h.get('title')}"
+    if h.get("incident_id"):
+        text += f" (part of incident {h['incident_id']})"
+    text += ". Raised by AEGIS's deterministic security rules."
+    details = {
+        "level": level,
+        "rule_id": h.get("rule_id"),
+        "frame_id": h.get("frame_id"),
+        "incident_id": h.get("incident_id"),
+        "source": "automated rule evaluation",
+    }
+    return EvidenceSnippet(str(h["hit_id"]), "RULE_HIT", h.get("timestamp"), text, details)
+
+
+def _incident_snippet(
+    incident_id: str, level: Any, location: Any, title: Any, opened_at: str | None, status: Any
+) -> EvidenceSnippet:
+    name = _level_name(level)
+    text = f"{name} incident at {location}: {title} (automatic status {status}). Level set by AEGIS's rules."
+    details = {
+        "level": name,
+        "location": location,
+        "auto_status": status,
+        "source": "automated incident correlation",
+    }
+    return EvidenceSnippet(incident_id, "INCIDENT", opened_at, text, details)
+
+
+def _frame_telemetry_snippets(record: FrameRecord) -> dict[str, EvidenceSnippet]:
+    """Snippets for the telemetry linked to one frame, each stating its correlation to the frame."""
+    link = record.telemetry_link
+    link_row = (
+        None
+        if link is None
+        else {
+            "quality": link.quality.value,
+            "telemetry_id": link.telemetry_id,
+            "offset_seconds": link.offset_seconds,
+            "location_conflict": link.location_conflict,
+        }
+    )
+    out: dict[str, EvidenceSnippet] = {}
+    for t in record.telemetry:
+        matched = link_row is not None and link_row["telemetry_id"] == t.telemetry_id
+        out[t.telemetry_id] = _snippet_of(
+            t, frame_id=record.frame.frame_id if matched else None, link=link_row if matched else None
+        )
+    return out
 
 
 def _frame_view(v: FrameView) -> dict[str, Any]:
@@ -292,6 +499,69 @@ def _frame_record(r: FrameRecord) -> dict[str, Any]:
     }
 
 
+def _describe_item(
+    evidence_id: str, kind: str, record: dict[str, Any], refs: Iterable[str]
+) -> EvidenceSnippet:
+    """A factual one-line description of any stored evidence record (resolver output)."""
+    if kind == "TELEMETRY":
+        origin = (record.get("metadata") or {}).get("data_origin")
+        return telemetry_snippet(
+            _telemetry_row(record),
+            mission_id=record.get("mission_id"),
+            data_origin=str(origin) if origin else None,
+        )
+    if kind == "RULE_HIT":
+        incident = next((r for r in refs if re.search(r"-I\d+$", r)), None)
+        return _hit_snippet({**record, "rule": record.get("rule_name"), "incident_id": incident})
+    if kind == "INCIDENT":
+        return _incident_snippet(
+            evidence_id,
+            record.get("level"),
+            record.get("location"),
+            record.get("title"),
+            record.get("opened_at"),
+            record.get("auto_status"),
+        )
+    if kind == "FRAME":
+        raw_frame = record.get("frame")
+        frame: dict[str, Any] = raw_frame if isinstance(raw_frame, dict) else record
+        text = f"{frame.get('location_id')}: {_clip(str(frame.get('description', '')))}"
+        link = record.get("telemetry_link")
+        if isinstance(link, dict):
+            text += f" Telemetry: {_relation(link)}" + (
+                f" ({link['telemetry_id']})." if link.get("telemetry_id") else "."
+            )
+        return EvidenceSnippet(evidence_id, "FRAME", frame.get("timestamp"), text)
+    if kind == "DETECTION":
+        d = record.get("detection") or {}
+        what = " ".join(str(x) for x in (d.get("colour"), d.get("label")) if x)
+        text = (
+            f"{what or 'object'} ({d.get('object_type')}) read from the TEXT of frame "
+            f"{record.get('frame_id')} (simulated perception, not image recognition)"
+        )
+        if d.get("unidentified"):
+            text += "; not identified"
+        return EvidenceSnippet(
+            evidence_id, "DETECTION", None, text + ".", {"frame_id": record.get("frame_id")}
+        )
+    if kind == "NOTIFICATION":
+        text = (
+            f"{record.get('kind')} notification ({_level_name(record.get('level'))}) for incident "
+            f"{record.get('incident_id')}: {record.get('title')}"
+        )
+        return EvidenceSnippet(evidence_id, "NOTIFICATION", record.get("timestamp"), text)
+    if kind == "MISSION":
+        text = (
+            f"Mission {record.get('mission_name')} ({record.get('status')}), "
+            f"{record.get('started_at')} to {record.get('ended_at')}"
+            + (", SIMULATED data" if record.get("simulated") else "")
+        )
+        return EvidenceSnippet(evidence_id, "MISSION", record.get("started_at"), text)
+    when = next((record.get(k) for k in ("timestamp", "opened_at", "created_at") if record.get(k)), None)
+    summary = str(record.get("title") or record.get("description") or record.get("label") or kind)
+    return EvidenceSnippet(evidence_id, kind, str(when) if when else None, _clip(summary, 160))
+
+
 def _bounded_json(payload: dict[str, Any]) -> str:
     text = json.dumps(payload, ensure_ascii=False, default=str)
     if len(text) <= MAX_RESULT_CHARS:
@@ -331,23 +601,30 @@ def _collect(value: Any, ids: list[str], times: list[str], key: str | None = Non
 
 
 # Short texts for the model prompt (every prompt token costs time on a CPU-only machine).
+SCOPE_NOTE = " Scoped to the mission under investigation (no mission_id argument)."
 PROMPT_DESCRIPTION = {
-    "search_frames": "Find frames by words in their text descriptions, location and/or time.",
-    "get_frame_details": "One frame: description, detections, telemetry, rule hits, incidents.",
-    "get_mission_details": "Mission metadata, counts and analysis status.",
-    "search_telemetry": "Drone telemetry (battery, altitude, location) in a time window or around a time.",
-    "get_mission_timeline": "Mission events in order, optionally filtered by kind and time.",
-    "get_correlated_evidence": "Resolve any evidence ID to its stored record and linked IDs.",
-    "search_incidents": "Stored incidents, most severe first; filter by level, status, location.",
-    "get_incident_details": "One incident: rule hits, rule facts, frames, telemetry, notifications.",
-    "get_mission_summary": "Mission overview with incidents by severity.",
+    "search_frames": "Find frames by words in their text descriptions, location and/or time window."
+    + SCOPE_NOTE,
+    "get_frame_details": "One frame by frame_id: description, detections, matched telemetry, rule hits, "
+    "incidents.",
+    "get_mission_details": "Mission metadata, counts and analysis status. Takes no arguments.",
+    "search_telemetry": "Drone telemetry (position, altitude, battery, speed) around one time OR in a "
+    "start/end window." + SCOPE_NOTE,
+    "get_mission_timeline": "Mission events in order, optionally filtered by kind and time." + SCOPE_NOTE,
+    "get_correlated_evidence": "Resolve any evidence ID from an earlier result to its stored record and "
+    "linked IDs.",
+    "search_incidents": "Stored incidents, most severe first; optional filters min_level, status, location."
+    + SCOPE_NOTE,
+    "get_incident_details": "One incident by incident_id: rule hits, rule facts, frames, telemetry, "
+    "notifications.",
+    "get_mission_summary": "Mission overview with incidents by severity. Takes no arguments.",
 }
 FIELD_HINT = {
     "query": "keywords, e.g. 'van' or 'person'",
     "location": "e.g. 'Gate A'",
     "start_time": "site-local time, e.g. 2026-12-08T00:37:00",
     "end_time": "site-local time",
-    "around_time": "site-local time",
+    "around_time": "site-local time; not together with start_time/end_time",
     "window_seconds": "seconds either side of around_time",
     "frame_id": "e.g. AEGIS-DEMO-001-F012811",
     "incident_id": "e.g. AEGIS-DEMO-001-I002",
@@ -355,14 +632,21 @@ FIELD_HINT = {
     "min_level": "lowest level to include",
     "status": "automatic incident status",
     "kinds": "event kinds to include",
+    "limit": "maximum results",
+    "offset": "results to skip",
 }
+# Constraint keywords copied from the full schema: only ones in the JSON-schema subset Gemini
+# documents for function parameters (Groq and Ollama accept standard JSON schema). Text length
+# limits are stated in the description instead.
+_BOUNDS = ("minimum", "maximum", "maxItems")
 
 
 def _compact_schema(model: type[BaseModel]) -> dict[str, Any]:
-    """A small JSON schema for the model prompt: type, enum and description per field.
+    """A small JSON schema for the model prompt: type, enum, bounds and description per field.
 
     Pydantic's full schema (titles, anyOf-null, $defs) is several times larger, and on a
-    CPU-only machine every prompt token costs time. Validation still uses the full model.
+    CPU-only machine every prompt token costs time. Validation still uses the full model;
+    this schema states the same accepted arguments, bounds, and that nothing else is accepted.
     """
     full = model.model_json_schema()
     defs = full.get("$defs", {})
@@ -380,10 +664,22 @@ def _compact_schema(model: type[BaseModel]) -> dict[str, Any]:
             compact["items"] = {k: v for k, v in item.items() if k in ("type", "enum")}
         if "enum" in base:
             compact["enum"] = base["enum"]
-        if name in FIELD_HINT:
-            compact["description"] = FIELD_HINT[name]
+        for key in _BOUNDS:
+            source = prop if key in prop else base
+            if key in source and source[key] is not None:
+                compact[key] = source[key]
+        hint = FIELD_HINT.get(name)
+        if base.get("maxLength") is not None:
+            hint = f"{hint + '; ' if hint else ''}at most {base['maxLength']} characters"
+        if hint:
+            compact["description"] = hint
         properties[name] = compact
-    return {"type": "object", "properties": properties, "required": list(full.get("required", []))}
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(full.get("required", [])),
+        "additionalProperties": False,
+    }
 
 
 def _significant_words(query: str) -> list[str]:
@@ -397,6 +693,35 @@ def _significant_words(query: str) -> list[str]:
         if category is not None and word.rstrip("s") in CATEGORY_WORDS:
             terms += [label for label, kind in OBJECT_LABELS.items() if kind == category]
     return list(dict.fromkeys(terms))[:16]
+
+
+def _clipped_arguments(arguments: Any) -> dict[str, Any]:
+    """A failed call's arguments for the trace: at most 10 keys, long text clipped (model input)."""
+    if not isinstance(arguments, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, value in list(arguments.items())[:10]:
+        text = value if isinstance(value, int | float | bool) or value is None else str(value)
+        out[str(key)[:40]] = _clip(text, MAX_ARGUMENT_CHARS) if isinstance(text, str) else text
+    return out
+
+
+def _argument_problems(tool: _Tool, exc: ValidationError) -> str:
+    """A validation failure the model can act on: what was wrong and which arguments exist."""
+    problems = []
+    for e in exc.errors()[:5]:
+        where = ".".join(map(str, e["loc"])) or "arguments"
+        if e["type"] == "extra_forbidden":
+            problems.append(f"{where}: not an argument of {tool.name}")
+        else:
+            problems.append(f"{where}: {e['msg']}")
+    accepted = list(tool.args.model_fields)
+    hint = (
+        f" Accepted arguments: {', '.join(accepted)}."
+        if accepted
+        else f" {tool.name} takes no arguments: send {{}}."
+    )
+    return "Invalid arguments: " + "; ".join(problems) + "." + hint
 
 
 # ---------------------------------------------------------------- the tools
@@ -438,13 +763,25 @@ class AnalystTools:
             return self._failed(
                 name, arguments, f"Unknown tool '{name}'. Allowed: {', '.join(TOOLS)}.", started
             )
-        try:
-            args = tool.args.model_validate(arguments)
-        except ValidationError as exc:
-            problems = "; ".join(
-                f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in exc.errors()[:5]
+        if not isinstance(arguments, dict):
+            return self._failed(
+                name, {}, "Invalid arguments: send a JSON object of named arguments.", started
             )
-            return self._failed(name, arguments, f"Invalid arguments: {problems}", started)
+        scoped = dict(arguments)
+        if SCOPE_ARGUMENT in scoped and SCOPE_ARGUMENT not in tool.args.model_fields:
+            given = scoped.pop(SCOPE_ARGUMENT)
+            if str(given).strip() != mission_id:
+                return self._failed(
+                    name,
+                    arguments,
+                    f"Invalid arguments: mission_id: this investigation is fixed to mission {mission_id}; "
+                    "tools cannot read another mission. Omit mission_id (no tool takes it).",
+                    started,
+                )
+        try:
+            args = tool.args.model_validate(scoped)
+        except ValidationError as exc:
+            return self._failed(name, arguments, _argument_problems(tool, exc), started)
         try:
             data = tool.run(self, mission_id, args)
         except ToolArgumentError as exc:
@@ -453,10 +790,27 @@ class AnalystTools:
             return self._failed(name, arguments, f"{exc} Candidates: {list(exc.candidates)}", started)
         except (EvidenceNotFoundError, SessionScopedEvidenceError, MissionNotFoundError) as exc:
             return self._failed(name, arguments, f"Not found: {exc}", started)
+        except DatabaseUnavailableError:
+            log.warning("analyst tool could not reach the database", extra={"tool": name})
+            return self._failed(
+                name,
+                arguments,
+                "The evidence database is temporarily unavailable; nothing was read.",
+                started,
+            )
         except ValueError as exc:
             return self._failed(name, arguments, f"Invalid request: {exc}", started)
         except AegisError as exc:
             return self._failed(name, arguments, f"The evidence service refused the request: {exc}", started)
+        except Exception as exc:  # a bug or a driver error: report it to the model without internals
+            log.error(
+                "analyst tool failed unexpectedly",
+                extra={"tool": name, "error_type": type(exc).__name__},
+                exc_info=True,
+            )
+            return self._failed(
+                name, arguments, "The tool failed with an internal error (logged); nothing was read.", started
+            )
         ids: list[str] = []
         times: list[str] = []
         _collect(data, ids, times)
@@ -474,6 +828,20 @@ class AnalystTools:
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
 
+    def describe(self, evidence_id: str, mission_id: str) -> EvidenceSnippet | None:
+        """The stored facts behind one evidence ID of this mission, or None (not stored, ambiguous,
+        another mission, or the database is unavailable). Used for cited IDs that no tool described."""
+        try:
+            if evidence_id == mission_id:
+                own: dict[str, EvidenceSnippet] = self._mission_details(mission_id, NoArgs())["_snippets"]
+                return own.get(mission_id)
+            item = self._evidence.resolve(evidence_id)
+        except AegisError:
+            return None
+        if item.mission_id != mission_id:
+            return None
+        return _describe_item(item.evidence_id, item.kind.value, item.record, item.refs)
+
     def exists(self, evidence_id: str, mission_id: str) -> bool:
         """True if the ID names exactly one stored record of this mission (used to re-verify citations)."""
         if evidence_id == mission_id:
@@ -488,7 +856,7 @@ class AnalystTools:
     def _failed(name: str, arguments: dict[str, Any], error: str, started: float) -> ToolResult:
         return ToolResult(
             name=name,
-            arguments=dict(arguments),
+            arguments=_clipped_arguments(arguments),
             ok=False,
             error=error,
             duration_ms=int((time.perf_counter() - started) * 1000),
@@ -527,15 +895,33 @@ class AnalystTools:
                 {**_frame_view(v), "matched_terms": hits} for v, hits in ranked[: a.limit]
             ]
             rows.sort(key=lambda r: r["timestamp"])
+            views = {v.frame.frame_id: v for v, _ in ranked[: a.limit]}
         else:
             page = self._queries.search_frames(limit=a.limit, **common)
             total, rows = page.total, [_frame_view(v) for v in page.items]
+            views = {v.frame.frame_id: v for v in page.items}
         snippets = {
             r["frame_id"]: EvidenceSnippet(
                 r["frame_id"], "FRAME", r["timestamp"], f"{r['location']}: {r['description']}"
             )
             for r in rows
         }
+        for frame_id in (r["frame_id"] for r in rows):
+            view = views.get(frame_id)
+            if view is None or view.link is None or view.link.correlation.telemetry is None:
+                continue
+            c = view.link.correlation
+            linked = view.link.correlation.telemetry
+            snippets[linked.telemetry_id] = _snippet_of(
+                linked,
+                frame_id=frame_id,
+                link={
+                    "quality": c.quality.value,
+                    "telemetry_id": c.telemetry_id,
+                    "offset_seconds": c.offset_seconds,
+                    "location_conflict": c.location_conflict,
+                },
+            )
         note = (
             "Search is literal word matching over the frame TEXT descriptions (simulated perception), "
             "not visual recognition. Similar descriptions do not prove the same real-world object."
@@ -574,16 +960,8 @@ class AnalystTools:
             )
         }
         for h in hits:
-            snippets[h["hit_id"]] = EvidenceSnippet(
-                h["hit_id"], "RULE_HIT", h["timestamp"], f"{h['level']} rule {h['rule_id']}: {h['title']}"
-            )
-        for t in frame["telemetry"]:
-            snippets[t["telemetry_id"]] = EvidenceSnippet(
-                t["telemetry_id"],
-                "TELEMETRY",
-                t["timestamp"],
-                f"battery {t['battery_pct']}%, altitude {t['altitude_m']} m, location {t['location']}",
-            )
+            snippets[h["hit_id"]] = _hit_snippet(h)
+        snippets.update(_frame_telemetry_snippets(e.record))
         for d in frame["detections"]:
             snippets[d["detection_id"]] = EvidenceSnippet(
                 d["detection_id"],
@@ -668,30 +1046,31 @@ class AnalystTools:
     def _search_telemetry(self, mission_id: str, a: SearchTelemetryArgs) -> dict[str, Any]:
         start, end = a.start_time, a.end_time
         if a.around_time is not None:
-            if a.around_time.tzinfo is not None:
-                raise ToolArgumentError("around_time is site-local: give it without a UTC offset")
             start = a.around_time - timedelta(seconds=a.window_seconds)
             end = a.around_time + timedelta(seconds=a.window_seconds)
         page = self._queries.telemetry(mission_id, start=start, end=end, limit=a.limit)
         rows = [_telemetry(t) for t in page.items]
-        snippets = {
-            r["telemetry_id"]: EvidenceSnippet(
-                r["telemetry_id"],
-                "TELEMETRY",
-                r["timestamp"],
-                f"battery {r['battery_pct']}%, altitude {r['altitude_m']} m, location {r['location']}",
+        snippets = {t.telemetry_id: _snippet_of(t) for t in page.items}
+        limitations = [
+            "Telemetry corroborates where and when the drone was; it says nothing about who or what "
+            "was seen.",
+            "These records are not matched to frames here; use get_frame_details for a frame's "
+            "correlation (EXACT, APPROXIMATE or MISSING).",
+        ]
+        incomplete = sorted({f for r in rows for f in r["missing_fields"]})
+        if incomplete:
+            limitations.append(f"Some records do not report: {', '.join(incomplete)} (shown as null).")
+        if not rows:
+            limitations.append(
+                "No telemetry is stored in this window; that is not evidence the drone was absent."
             )
-            for r in rows
-        }
         return {
             "total_matches": page.total,
             "returned": len(rows),
             "window": [_iso(start), _iso(end)],
+            "time_basis": TIME_BASIS,
             "telemetry": rows,
-            "limitations": [
-                "Telemetry corroborates where and when the drone was; it "
-                "says nothing about who or what was seen."
-            ],
+            "limitations": limitations,
             "_snippets": snippets,
         }
 
@@ -744,10 +1123,6 @@ class AnalystTools:
                 "location": frame.get("location_id"),
                 "description": _clip(str(frame.get("description", ""))),
             }
-        when = next((record.get(k) for k in ("timestamp", "opened_at", "created_at") if record.get(k)), None)
-        summary = str(
-            record.get("title") or record.get("description") or record.get("label") or item.kind.value
-        )
         return {
             "evidence_id": item.evidence_id,
             "kind": item.kind.value,
@@ -759,9 +1134,7 @@ class AnalystTools:
             if item.provenance is None or not item.provenance.simulated_perception
             else ["Detections were read from frame TEXT (simulated perception), not from images."],
             "_snippets": {
-                item.evidence_id: EvidenceSnippet(
-                    item.evidence_id, item.kind.value, str(when) if when else None, _clip(summary, 160)
-                )
+                item.evidence_id: _describe_item(item.evidence_id, item.kind.value, item.record, item.refs)
             },
         }
 
@@ -801,8 +1174,8 @@ class AnalystTools:
             "evidence that nothing happened.",
         ]
         snippets = {
-            r["incident_id"]: EvidenceSnippet(
-                r["incident_id"], "INCIDENT", r["opened_at"], f"{r['level']} at {r['location']}: {r['title']}"
+            r["incident_id"]: _incident_snippet(
+                r["incident_id"], r["level"], r["location"], r["title"], r["opened_at"], r["auto_status"]
             )
             for r in rows
         }
@@ -835,25 +1208,17 @@ class AnalystTools:
             for h in d.hits
         ]
         snippets = {
-            i.incident_id: EvidenceSnippet(
-                i.incident_id, "INCIDENT", _iso(i.opened_at), f"{i.level.name} at {i.location}: {i.title}"
+            i.incident_id: _incident_snippet(
+                i.incident_id, i.level.name, i.location, i.title, _iso(i.opened_at), i.auto_status.value
             )
         }
         for h in hits:
-            snippets[h["hit_id"]] = EvidenceSnippet(
-                h["hit_id"], "RULE_HIT", h["timestamp"], f"{h['level']} rule {h['rule_id']}: {h['title']}"
-            )
-        for f in frames:
+            snippets[h["hit_id"]] = _hit_snippet({**h, "incident_id": i.incident_id})
+        for f, record in zip(frames, d.frames, strict=True):
             snippets[f["frame_id"]] = EvidenceSnippet(
                 f["frame_id"], "FRAME", f["timestamp"], f"{f['location']}: {f['description']}"
             )
-            for t in f["telemetry"]:
-                snippets[t["telemetry_id"]] = EvidenceSnippet(
-                    t["telemetry_id"],
-                    "TELEMETRY",
-                    t["timestamp"],
-                    f"battery {t['battery_pct']}%, altitude {t['altitude_m']} m, location {t['location']}",
-                )
+            snippets.update(_frame_telemetry_snippets(record))
         return {
             "incident": {
                 "incident_id": i.incident_id,

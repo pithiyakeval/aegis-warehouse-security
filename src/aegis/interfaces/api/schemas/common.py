@@ -105,8 +105,10 @@ def time_range(
 
 # Documented error responses, reused by the routers.
 def errors(*statuses: int) -> dict[int | str, dict[str, Any]]:
-    text = {400: "Request rejected", 403: "Refused: accepted only from the local machine", 404: "Not found",
-            409: "Conflicts with the current state", 422: "Invalid request", 500: "Unexpected server error",
+    text = {400: "Request rejected", 401: "A valid API key is required (authentication enabled)",
+            403: "Refused: needs the operator key, or (without authentication) the local machine",
+            404: "Not found", 409: "Conflicts with the current state", 422: "Invalid request",
+            429: "Rate limit reached; see Retry-After", 500: "Unexpected server error",
             502: "The language model returned an unusable reply",
             503: "Database or language model unavailable"}
     return {s: {"model": ErrorResponse, "description": text[s]} for s in statuses}

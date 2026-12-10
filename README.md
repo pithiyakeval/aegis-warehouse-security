@@ -21,7 +21,7 @@ operators' questions. A Streamlit command centre sits on top.
 - **Evidence IDs**: every hit, incident, and notification references the stored observation (`OBS-n`).
 - **AI analyst (LLM)**: ask about a stored mission; a local Ollama model (`ministral-3:3b`) calls nine read-only evidence tools (at most 4 rounds, 8 calls), and AEGIS validates every evidence ID it cites. Structured findings with severity, stored evidence, tool trace, limitations and follow-ups. See [docs/AI_AGENT_ARCHITECTURE.md](docs/AI_AGENT_ARCHITECTURE.md).
 - **Copilot Q&A**: deterministic question answering with an evidence table (not an LLM).
-- **REST API (FastAPI)**: read stored missions, frames, telemetry, timeline and correlations; create missions and drive their lifecycle. OpenAPI docs at `/docs`. Unauthenticated, localhost only.
+- **REST API (FastAPI)**: read stored missions, frames, telemetry, timeline and correlations; create missions and drive their lifecycle. OpenAPI docs at `/docs`. API-key authentication (operator and read-only keys) and per-key rate limits; without a key it is localhost only.
 - **Command centre**: twelve workspaces (Overview, Command Center, Live Operations, Warehouse Map, Incident Center, Event Explorer, Video Intelligence, AI Analyst, AI Copilot, AI Agents, Analytics, System Settings).
 
 ## Quick start (Windows PowerShell)
@@ -83,7 +83,7 @@ aegis-api                               # or: uvicorn aegis.interfaces.api.app:a
 
 - Swagger UI: <http://127.0.0.1:8000/docs> · ReDoc: <http://127.0.0.1:8000/redoc> · contract: `/openapi.json`
 - Endpoints, error codes, timestamp and pagination rules: [docs/API.md](docs/API.md)
-- **No authentication.** It binds to `127.0.0.1` by default; do not expose it on a network.
+- **Authentication.** Set `AEGIS_API_KEY` (and optionally a read-only `AEGIS_API_READ_KEY`) before exposing it; clients send `Authorization: Bearer <key>`. Without a key it binds to `127.0.0.1` by default and must stay there; `AEGIS_ENV=production` refuses a public address without a key. See [docs/SECURITY.md](docs/SECURITY.md#http-api).
 
 **Postman.** Import [`docs/postman/AEGIS_API.postman_collection.json`](docs/postman/AEGIS_API.postman_collection.json)
 (**Import** → select the file). The collection *AEGIS API v1* uses the variable `base_url`
@@ -134,4 +134,4 @@ docs/              architecture, data flow, security, agents, ADRs, audit
 1. **Milestone 2:** persist incidents, notifications, notes, and an audit log; human incident lifecycle (NEW → ACKNOWLEDGED → INVESTIGATING → RESOLVED → CLOSED).
 2. **Milestone 3:** LLM provider port (Ollama first) and evidence-grounded incident explanation.
 3. **Milestone 4:** typed read-only tools and a controlled investigation workflow.
-4. Later: API authentication and roles, PostgreSQL, live camera/drone ingestion, React front end.
+4. Later: user identities and per-mission roles, PostgreSQL, live camera/drone ingestion, React front end.

@@ -8,6 +8,7 @@ the request ID, and the client receives a generic message plus that ID.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -30,7 +31,10 @@ from aegis.core.exceptions import (
     InvalidInputError,
     InvalidStateTransitionError,
     InvalidTelemetryError,
+    InvestigationInterruptedError,
+    InvestigationNotFoundError,
     LLMResponseError,
+    LLMTemporarilyUnavailableError,
     LLMUnavailableError,
     MissionNotFoundError,
     MissionNotReadyError,
@@ -55,6 +59,7 @@ class ApiError(Exception):
 # Most specific first: the first matching class wins.
 AEGIS_ERRORS: tuple[tuple[type[AegisError], int, str], ...] = (
     (MissionNotFoundError, 404, "MISSION_NOT_FOUND"),
+    (InvestigationNotFoundError, 404, "INVESTIGATION_NOT_FOUND"),
     (EvidenceNotFoundError, 404, "EVIDENCE_NOT_FOUND"),
     (RecordNotFoundError, 404, "RECORD_NOT_FOUND"),
     (SessionScopedEvidenceError, 404, "SESSION_SCOPED_EVIDENCE"),
@@ -84,12 +89,15 @@ def _request_id(request: Request) -> str | None:
     return getattr(request.state, "request_id", None)
 
 
-def _respond(request: Request, status: int, code: str, message: str, details: Any = None) -> JSONResponse:
+def _respond(request: Request, status: int, code: str, message: str, details: Any = None,
+             retry_after: float | None = None) -> JSONResponse:
     response = JSONResponse(error_body(code, message, details), status_code=status)
     if rid := _request_id(request):
         response.headers[REQUEST_ID_HEADER] = rid
-    if status == 503:
-        response.headers["Retry-After"] = "5"
+    if status in (429, 503):
+        # The provider's own wait when it gave one (bounded), else a short default.
+        wait = 5 if retry_after is None else min(900, max(1, math.ceil(retry_after)))
+        response.headers["Retry-After"] = str(wait)
     return response
 
 
@@ -120,7 +128,14 @@ async def _aegis_error(request: Request, exc: Exception) -> JSONResponse:
         # LLM messages are operator-safe (endpoint, model, timeout; never the API key or the prompt).
         message = (str(exc) if code in {"DATA_INTEGRITY_ERROR", "LLM_UNAVAILABLE", "LLM_BAD_RESPONSE"}
                    else "The database is unavailable or busy. Try again shortly.")
-        return _respond(request, status, code, message)
+        retry_after = exc.retry_after if isinstance(exc, LLMTemporarilyUnavailableError) else None
+        details = None
+        if isinstance(exc, InvestigationInterruptedError):
+            # The investigation so far (stored evidence, tool trace; no interpretation) is returned,
+            # and kept for resumption without re-running tools when ``resumable``.
+            details = {"investigation_id": exc.investigation_id, "resumable": exc.resumable,
+                       "partial_response": exc.partial}
+        return _respond(request, status, code, message, details, retry_after)
     if isinstance(exc, AmbiguousEvidenceIdError):          # list every reading; the client chooses
         candidates = [{"kind": kind, "mission_id": mission} for kind, mission in exc.candidates]
         return _respond(request, status, code, str(exc), {"candidates": candidates})
