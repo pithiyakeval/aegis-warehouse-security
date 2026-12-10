@@ -32,19 +32,27 @@ def final_answer_messages(messages: Sequence[ChatMessage]) -> list[ChatMessage]:
 
     System and user messages are kept as they are. Assistant text is kept, without reasoning.
     Each run of tool calls and results becomes one user message: the tool name, its arguments
-    and the complete result text (evidence IDs included), in order. Nothing is dropped. The
-    conversation ends with a user message, so the model writes a new answer.
+    and the complete result text (evidence IDs included), in order. Nothing is dropped.
+
+    The conversation ends with an explicit request for the answer. ``FINALIZE_REQUEST`` is
+    appended when it would otherwise end with assistant text or with the evidence block (the
+    agent does not keep the model's READY reply, so after tool rounds the history ends with the
+    last tool results). When the caller already ends with its own user instruction (a
+    correction, or the simpler retry's instruction), that instruction stays the last message.
     """
     flat: list[ChatMessage] = []
     entries: list[str] = []
     open_calls: list[ToolCall] = []
+    evidence_blocks: list[ChatMessage] = []
 
     def flush() -> None:
         for unanswered in open_calls:
             entries.append(_evidence_entry(unanswered.name, unanswered.arguments, "(no result was returned)"))
         open_calls.clear()
         if entries:
-            flat.append(ChatMessage(role="user", content="\n\n".join([EVIDENCE_HEADER, *entries])))
+            block = ChatMessage(role="user", content="\n\n".join([EVIDENCE_HEADER, *entries]))
+            flat.append(block)
+            evidence_blocks.append(block)
             entries.clear()
 
     for m in messages:
@@ -61,7 +69,8 @@ def final_answer_messages(messages: Sequence[ChatMessage]) -> list[ChatMessage]:
             flush()
             flat.append(ChatMessage(role=m.role, content=m.content))  # no reasoning, no tool fields
     flush()
-    if not flat or flat[-1].role != "user":
+    ends_with_evidence = bool(evidence_blocks) and flat[-1] is evidence_blocks[-1]
+    if not flat or flat[-1].role != "user" or ends_with_evidence:
         flat.append(ChatMessage(role="user", content=FINALIZE_REQUEST))
     return flat
 

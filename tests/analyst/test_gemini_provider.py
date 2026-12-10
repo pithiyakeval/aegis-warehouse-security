@@ -33,6 +33,7 @@ from aegis.infrastructure.llm import gemini
 from aegis.infrastructure.llm.gemini import GeminiChatModel
 from aegis.infrastructure.llm.groq import GroqChatModel
 from aegis.infrastructure.llm.router import FallbackChatModel
+from aegis.infrastructure.llm.transcript import EVIDENCE_HEADER, FINALIZE_REQUEST
 
 KEY = "AIza-test-not-a-real-key-0123456789"
 MODEL = "gemini-3.8-flash"
@@ -397,8 +398,9 @@ def test_the_final_answer_uses_a_json_schema_over_the_evidence_transcript(llm: A
     assert config.response_mime_type == "application/json" and config.response_json_schema == schema
     assert config.tools is None and config.tool_config is None  # no executable tools
     kinds = llm.parts_of(fake.requests[0]["contents"])
-    assert all(kind == "text" for _, kind, _ in kinds) and kinds[-1][0] == "user"
-    evidence = kinds[-1][2]
+    assert all(kind == "text" for _, kind, _ in kinds) and kinds[-1] == ("user", "text", FINALIZE_REQUEST)
+    assert kinds[-2][0] == "user"
+    evidence = kinds[-2][2]
     assert 'Tool: search_incidents\nArguments: {"limit": 2}' in evidence and "AEGIS-DEMO-001-I001" in evidence
 
 
@@ -558,7 +560,8 @@ def test_status_failures(llm: Any, failure: Exception, reachable: bool, text: st
 # ---------------------------------------------------------------- the real agent over Gemini
 def test_the_investigation_agent_runs_on_gemini(llm: Any, tools: AnalystTools, kit: Any) -> None:
     def final(contents: list[types.Content], config: Any) -> Any:
-        evidence = llm.parts_of(contents)[-1][2]
+        assert llm.parts_of(contents)[-1] == ("user", "text", FINALIZE_REQUEST)
+        evidence = llm.parts_of(contents)[-2][2]
         incident = next(i for i in kit.ids_in([evidence]) if "-I" in i)
         finding = {"title": "t", "explanation": "e", "severity": "HIGH", "evidence_ids": [incident]}
         return llm.gemini_reply(llm.text(kit.answer([finding], answer="From Gemini.")))
@@ -578,3 +581,25 @@ def test_the_investigation_agent_runs_on_gemini(llm: Any, tools: AnalystTools, k
     assert ("user", "response", ("g1", "search_incidents")) in round_two
     result = fake.requests[1]["contents"][-1].parts[0].function_response.response
     assert json.dumps(result).count("AEGIS-DEMO-001-I") >= 1  # the real tool output went back
+
+
+def test_the_final_request_after_tool_rounds_and_ready_asks_for_the_answer(
+    llm: Any, tools: AnalystTools, kit: Any
+) -> None:
+    """F1/D1, as on Groq: after the tool rounds and READY, the structured request ends with an
+    explicit final-answer request after the evidence transcript."""
+    fake = llm.FakeGemini(
+        llm.gemini_reply(llm.function_call("search_incidents", {"limit": 3}, "g1", SIGNATURE)),
+        llm.gemini_reply(llm.text("READY")),
+        llm.gemini_reply(llm.text(kit.answer([], answer="Answered."))),
+    )
+    response, _ = InvestigationAgent(model(fake), tools).ask(kit.DEMO, "Anything serious?")
+    assert response.answer == "Answered."
+
+    final = fake.requests[2]
+    assert final["config"].tools is None and final["config"].response_json_schema
+    parts = llm.parts_of(final["contents"])
+    assert parts[-1] == ("user", "text", FINALIZE_REQUEST)
+    assert parts[-2][:2] == ("user", "text") and parts[-2][2].startswith(EVIDENCE_HEADER)
+    assert [text for _, _, text in parts].count(FINALIZE_REQUEST) == 1
+    assert ("model", "text", "READY") not in parts  # the READY reply itself is not sent

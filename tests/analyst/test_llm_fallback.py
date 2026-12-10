@@ -26,6 +26,7 @@ from aegis.infrastructure.llm import groq, router
 from aegis.infrastructure.llm.gemini import GeminiChatModel
 from aegis.infrastructure.llm.groq import GroqChatModel
 from aegis.infrastructure.llm.router import FallbackChatModel, Provider, ProviderHealth
+from aegis.infrastructure.llm.transcript import FINALIZE_REQUEST
 
 USER = [ChatMessage(role="user", content="q")]
 SWITCH = "Groq rate limit reached. Continuing investigation with Gemini."
@@ -303,7 +304,8 @@ def test_groq_rate_limit_mid_investigation_continues_on_gemini(
 
     def final(contents: list[Any], config: Any) -> Any:
         assert config.tools is None and config.response_json_schema is not None
-        evidence = llm.parts_of(contents)[-1][2]
+        assert llm.parts_of(contents)[-1] == ("user", "text", FINALIZE_REQUEST)
+        evidence = llm.parts_of(contents)[-2][2]
         incident = next(i for i in kit.ids_in([evidence]) if "-I" in i)  # found by GROQ's tool round
         retrieved.append(incident)
         finding = {

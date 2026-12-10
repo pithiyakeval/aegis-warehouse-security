@@ -629,7 +629,8 @@ def test_the_investigation_agent_round_trips_ids_and_reasoning_and_hides_reasoni
         "reasoning" not in m and "tool_calls" not in m and m["role"] != "tool" for m in final["messages"]
     )
     assert SECRET_REASONING not in json.dumps(final)  # not even flattened into the transcript
-    assert results[0]["content"] in final["messages"][-1]["content"]  # the evidence itself is kept
+    assert results[0]["content"] in final["messages"][-2]["content"]  # the evidence itself is kept
+    assert final["messages"][-1] == {"role": "user", "content": groq.FINALIZE_REQUEST}
 
     shown = response.model_dump_json() + conversation.model_dump_json()
     assert SECRET_REASONING not in shown and "reasoning" not in json.loads(response.model_dump_json())
@@ -709,7 +710,9 @@ def test_final_answer_after_tool_rounds_sends_evidence_as_text_not_tool_protocol
     }  # fmt: skip  -- no tools, no tool_choice
     assert final["response_format"]["type"] == "json_schema"
     sent = final["messages"]
-    assert [m["role"] for m in sent] == ["system", "user", "user"]  # rules, question + context, evidence
+    # rules, question + context, evidence, then the explicit request for the answer
+    assert [m["role"] for m in sent] == ["system", "user", "user", "user"]
+    assert sent[3]["content"] == groq.FINALIZE_REQUEST
     assert all(set(m) == {"role", "content"} for m in sent)  # no tool_calls / tool_call_id / name / reasoning
     evidence = sent[2]["content"]
     assert evidence.startswith(groq.EVIDENCE_HEADER)
@@ -759,7 +762,8 @@ def test_an_invalid_final_answer_is_retried_over_the_same_flattened_history(
     response, _ = InvestigationAgent(model(), tools).ask(kit.DEMO, "Anything serious?")
     assert response.answer == "Second try."
     first, retry = fake.requests[2]["body"]["messages"], fake.requests[3]["body"]["messages"]
-    assert retry[: len(first)] == first  # same evidence transcript, then the correction
+    assert first[-1] == {"role": "user", "content": groq.FINALIZE_REQUEST}  # the first request asked for it
+    assert retry[: len(first) - 1] == first[:-1]  # same evidence transcript, then the correction
     assert retry[-2] == {"role": "assistant", "content": '{"answer": "missing the required fields"}'}
     assert retry[-1]["role"] == "user" and "could not be used" in retry[-1]["content"]
     assert groq.FINALIZE_REQUEST not in [m["content"] for m in retry]  # ends on the agent's own request
@@ -806,6 +810,7 @@ def test_the_final_answer_payload_for_a_given_history(http: Any) -> None:
                 + '\n\nTool: get_frame_details\nArguments: {"frame_id": "F7"}\nResult:\n'
                 + '{"ok": false, "error": "budget"}',
             },
+            {"role": "user", "content": groq.FINALIZE_REQUEST},
         ],
         "temperature": 0.2,
         "max_completion_tokens": 1200 + groq.REASONING_HEADROOM_TOKENS,
@@ -849,3 +854,19 @@ def test_a_history_ending_with_assistant_text_gets_an_explicit_final_request(htt
         {"role": "user", "content": groq.FINALIZE_REQUEST},
     ]
     assert SECRET_REASONING not in json.dumps(sent)
+
+
+def test_the_final_request_after_tool_rounds_and_ready_asks_for_the_answer(
+    http: Any, tools: AnalystTools, kit: Any
+) -> None:
+    """F1/D1: the agent does not append the READY reply, so the flattened history ends with the
+    evidence block. The structured request must still end with an explicit final-answer request."""
+    fake = http(*investigation(kit, groq_like(kit.answer(answer="Answered."))))
+    response, _ = InvestigationAgent(model(), tools).ask(kit.DEMO, "What were the most serious incidents?")
+    assert response.answer == "Answered."
+
+    final = fake.requests[3]["body"]["messages"]
+    assert final[-1] == {"role": "user", "content": groq.FINALIZE_REQUEST}
+    assert final[-2]["role"] == "user" and final[-2]["content"].startswith(groq.EVIDENCE_HEADER)
+    assert [m["content"] for m in final].count(groq.FINALIZE_REQUEST) == 1
+    assert "I have what I need." not in json.dumps(final)  # the READY reply itself is not sent
