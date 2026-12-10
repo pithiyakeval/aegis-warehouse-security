@@ -30,6 +30,9 @@ data/*
 !data/.gitkeep
 logs/
 *.log
+# Production smoke-test reports (scripts/smoke_production.py --report): private operational
+# artifacts naming the deployment, the mission and its evidence IDs.
+smoke-reports/
 
 # IDE and OS state
 .vscode/
