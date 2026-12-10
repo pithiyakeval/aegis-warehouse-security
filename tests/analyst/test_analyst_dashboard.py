@@ -16,10 +16,13 @@ I_VAN, F_VAN = f"{DEMO}-I001", f"{DEMO}-F012811"
 
 
 @pytest.fixture(autouse=True)
-def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("AEGIS_DATABASE_PATH", str(tmp_path / "aegis-analyst-dashboard.db"))
-    monkeypatch.setenv("AEGIS_LLM_PROVIDER", "none")  # no real model unless a test injects one
-
+def isolated(monkeypatch, tmp_path):
+    monkeypatch.setenv("AEGIS_DATABASE_BACKEND", "sqlite")
+    monkeypatch.setenv(
+        "AEGIS_DATABASE_PATH",
+        str(tmp_path / "aegis-analyst-dashboard.db"),
+    )
+    monkeypatch.setenv("AEGIS_LLM_PROVIDER", "none")
 
 def run(at: AppTest) -> AppTest:
     at.run(timeout=60)
