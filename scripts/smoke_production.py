@@ -780,8 +780,8 @@ BASIS_REASONS = (
     "The mission is simulated and its perception is text-based (no computer vision): conclusions "
     "about real-world events cannot be stronger than that.",
     "The findings rest only on telemetry or mission metadata, which cannot show what was observed.",
-    "The investigation was incomplete (tool budget reached, interrupted, or a tool call failed and "
-    "was not recovered).",
+    "The investigation was incomplete (tool budget or round limit reached, interrupted, or a tool "
+    "call failed and was not recovered).",
     "The model requested no evidence tool.",
     "No interpretation was written, so there is nothing to be confident in.",
 )
@@ -800,7 +800,10 @@ _BASIS = (
 )
 
 # Notices become codes; their text (which can quote provider error messages) is never kept.
-_REASON = r"\((?:error code ([A-Za-z0-9_]{1,64})|structured output failed)\)"
+_REASON = (
+    r"\((?:error code ([A-Za-z0-9_]{1,64})"
+    r"|structured output failed|invalid answer|unusable reply)\)"
+)  # the agent's fixed reason phrases; never provider text
 _SIMPLER_RETRY = re.compile(
     r"^\S{1,100} could not generate the structured answer "
     + _REASON
@@ -812,6 +815,8 @@ _FINALIZER = re.compile(
     + r", also on a simpler retry; (\S{1,100}) wrote the final answer from the same retrieved "
     r"evidence\. No tool was run again\.$"
 )
+# The start of the agent's fixed round-limit limitation; only a yes/no is reported, never the text.
+ROUND_LIMIT_PREFIX = "The investigation reached its round limit ("
 _SWITCH = re.compile(r"Continuing investigation with ([A-Za-z]{1,20})\.$")
 _RESUMED = re.compile(r"^Resumed investigation ([0-9a-f]{32}): ")
 _NO_ANSWER = "No language model produced a valid final answer ("
@@ -998,6 +1003,7 @@ def investigation_record(
     removed: list[Any] = (
         response["removed_citations"] if isinstance(response.get("removed_citations"), list) else []
     )
+    limitations: list[Any] = response["limitations"] if isinstance(response.get("limitations"), list) else []
     record.update(
         {
             "investigation_id": _token(response.get("investigation_id"), _HEX32),
@@ -1018,6 +1024,9 @@ def investigation_record(
                 for c in calls[:20]
             ],
             "rounds": _int(response.get("rounds")),
+            "round_limit_reached": any(
+                isinstance(lim, str) and lim.startswith(ROUND_LIMIT_PREFIX) for lim in limitations
+            ),
             "duration_ms": _int(response.get("duration_ms")),
             "confidence": _number(response.get("confidence")),
             "model_confidence": _number(response.get("model_confidence")),

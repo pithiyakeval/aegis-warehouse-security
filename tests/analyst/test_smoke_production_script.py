@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from aegis.application.analyst import MAX_ROUNDS
 from aegis.bootstrap.container import build_mission_analysis, build_video_intelligence
 from aegis.core.config import Settings
 from aegis.core.exceptions import LLMStructuredOutputError, LLMTemporarilyUnavailableError
@@ -960,6 +961,27 @@ def test_every_check_name_the_script_writes_is_allowlisted(smoke: Any) -> None:
             "tool was run again.",
             {"code": "FINALIZER_WROTE_ANSWER", "error_code": None, "finalizer": "gemini-2.5-flash"},
         ),
+        (  # B2/D2: two invalid replies, then the simpler retry worked
+            "openai/gpt-oss-20b could not generate the structured answer (invalid answer); "
+            "a simpler retry from the same evidence succeeded.",
+            {"code": "SIMPLER_RETRY_SUCCEEDED", "error_code": None},
+        ),
+        (  # B2/D3: an unusable reply, then the simpler retry worked
+            "openai/gpt-oss-20b could not generate the structured answer (unusable reply); "
+            "a simpler retry from the same evidence succeeded.",
+            {"code": "SIMPLER_RETRY_SUCCEEDED", "error_code": None},
+        ),
+        (  # B2/D3: a permanent configuration error: no answer, and no other model was used
+            "No language model produced a valid final answer (openai/gpt-oss-20b: model unavailable). This "
+            "is a configuration problem (for example a rejected key or a missing model), so no other model "
+            "was used. Nothing was invented: the retrieved evidence is listed in the tool trace.",
+            {"code": "NO_VALID_ANSWER"},
+        ),
+        (  # an unknown reason phrase is not recognised
+            "openai/gpt-oss-20b could not generate the structured answer (Groq said: secret); "
+            "a simpler retry from the same evidence succeeded.",
+            {"code": "OTHER"},
+        ),
         (
             "Resumed investigation " + "a" * 32 + ": the final answer was written from the evidence "
             "retrieved before the interruption. No tool was run again.",
@@ -1008,6 +1030,50 @@ def test_the_agents_own_simpler_retry_notice_is_recognised(smoke: Any, harness: 
     assert report.failed == []
     notices = report.investigations[0]["notices"]
     assert {"code": "SIMPLER_RETRY_SUCCEEDED", "error_code": "tool_use_failed"} in notices
+
+
+def test_a_round_limited_investigation_is_flagged_without_copying_its_text(
+    smoke: Any, harness: Any, kit: Any
+) -> None:
+    """B2/D4: the report says yes/no; the limitation text itself is never copied."""
+    endless = [[("get_incident_details", {"incident_id": I_VAN})]] + [
+        [("search_frames", {"query": f"word{n}"})] for n in range(MAX_ROUNDS - 1)
+    ]
+    client, _ = harness(kit.ScriptedModel(endless, investigating_model(kit).finals[0]))
+    report = run(smoke, client, questions=[smoke.DEFAULT_QUESTIONS[0]])
+    record = report.investigations[0]
+    assert record["answered"] and record["status"] == "COMPLETE" and record["rounds"] == MAX_ROUNDS
+    assert record["round_limit_reached"] is True
+    # the existing incomplete-investigation cap applies, and its reason is recognised, not withheld
+    assert record["confidence"] == 0.6
+    assert (
+        "Capped at 0.60: The investigation was incomplete (tool budget or round limit reached, "
+        "interrupted, or a tool call failed and was not recovered)." in record["confidence_basis"]
+    )
+    assert "[withheld: unrecognised basis line]" not in record["confidence_basis"]
+    assert "reached its round limit" not in json.dumps(report.investigations)  # the note is not copied
+
+
+def test_an_investigation_that_finished_early_is_not_flagged(smoke: Any, harness: Any, kit: Any) -> None:
+    client, _ = harness(investigating_model(kit))
+    report = run(smoke, client, questions=[smoke.DEFAULT_QUESTIONS[0]])
+    record = report.investigations[0]
+    assert record["round_limit_reached"] is False
+    assert not any("incomplete" in line for line in record["confidence_basis"])
+
+
+@pytest.mark.parametrize("limitations", [None, "not a list", [42, None], ["Something else."]])
+def test_round_limit_reached_is_false_for_anything_else(smoke: Any, limitations: Any) -> None:
+    answer = {"response": {"status": "COMPLETE", "limitations": limitations}}
+    record = smoke.investigation_record("question 1", "q", answer, {}, mission=DEMO)
+    assert record["round_limit_reached"] is False
+
+
+def test_the_round_limit_prefix_is_still_the_agents_own() -> None:
+    """A drift guard: if the agent rewords its round-limit note, the report would never flag it."""
+    from aegis.application.analyst.agent import ROUND_LIMIT_NOTE
+
+    assert ROUND_LIMIT_NOTE.format(rounds=MAX_ROUNDS).startswith(load_script().ROUND_LIMIT_PREFIX)
 
 
 def test_the_recognised_basis_reasons_are_still_the_agents_own() -> None:

@@ -185,6 +185,14 @@ NUDGE = (
     "question needs, then answer."
 )
 
+# Shown in ``limitations`` when the investigation stopped because it used every model round, not
+# because the model said it had enough evidence. The smoke report recognises it by its start.
+ROUND_LIMIT_NOTE = (
+    "The investigation reached its round limit ({rounds} model rounds per question) before the model "
+    "said it had enough evidence; the answer was written from the evidence retrieved by then."
+)
+FINAL_ANSWER_ATTEMPTS = 2  # structured requests on the investigating model before recovery takes over
+
 _ID_IN_TEXT = re.compile(
     r"\b[A-Za-z0-9][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)*-[FTI]\d{3,9}(?:-[HDN]\d{2,3})?\b"
     r"|\bAUD-\d+\b"
@@ -233,6 +241,8 @@ class InvestigationState:
     rounds: int = 0
     tool_calls: int = 0
     budget_note: str | None = None
+    round_limit_note: str | None = None  # set when every model round was used (``ROUND_LIMIT_NOTE``)
+    stop_reason: str | None = None  # why the tool rounds ended: "ready", "tool_budget" or "round_limit"
     interruption: str | None = None  # why the investigation stopped early, if it did
     started: float = field(default_factory=time.monotonic)
 
@@ -362,6 +372,7 @@ class InvestigationAgent:
                         state.messages.append(ChatMessage(role="assistant", content=message.content))
                     state.messages.append(ChatMessage(role="user", content=NUDGE))
                     continue
+                state.stop_reason = "ready"
                 break
             state.messages.append(message)
             for call in message.tool_calls:
@@ -388,7 +399,15 @@ class InvestigationAgent:
                     )
                 )
             if state.budget_note:
+                state.stop_reason = "tool_budget"
                 break
+        else:  # every round was used and the model never said it was ready: say so, never hide it
+            state.stop_reason = "round_limit"
+            state.round_limit_note = ROUND_LIMIT_NOTE.format(rounds=self._max_rounds)
+            log.warning(
+                "analyst investigation reached the round limit",
+                extra={**state.context, "rounds": state.rounds, "tools": state.tool_calls},
+            )
 
     def _conclude(self, state: InvestigationState) -> tuple[AgentResponse, Conversation]:
         """Final answer, validation, and the response. Keeps the state when no answer was written."""
@@ -413,6 +432,7 @@ class InvestigationAgent:
                 "provider": response.final_answer_provider,
                 "model": response.model,
                 "rounds": state.rounds,
+                "stop_reason": state.stop_reason,
                 "tools": state.tool_calls,
                 "tool_failures": sum(1 for t in state.trace if not t.ok),
                 "evidence": len(response.retrieved_evidence),
@@ -447,6 +467,7 @@ class InvestigationAgent:
                 "stage": stage,
                 "resumable": resumable,
                 "rounds": state.rounds,
+                "stop_reason": state.stop_reason,
                 "tools": state.tool_calls,
                 "evidence": len(partial.retrieved_evidence),
                 "retry_after_seconds": exc.retry_after,
@@ -578,19 +599,37 @@ class InvestigationAgent:
         tools exactly, without a new user message: the chat template puts the tool list before the
         LAST user message, so an added message would invalidate the cached prompt and re-read the
         whole investigation. (Cloud adapters drop the tools from a structured request themselves.)
-        If the provider cannot generate the structured output at all, ``_recover_final_answer``
-        takes over; it never runs a tool. ``LLMTemporarilyUnavailableError`` (no provider left)
-        propagates: the caller keeps the investigation.
+        ``_recover_final_answer`` takes over (it never runs a tool) when:
+
+        - the provider cannot generate the structured output at all (``LLMStructuredOutputError``);
+        - every one of the ``FINAL_ANSWER_ATTEMPTS`` replies is not a valid answer (D2);
+        - the reply cannot be used at all (``LLMResponseError``, D3).
+
+        A permanent ``LLMUnavailableError`` (rejected key, missing model, nothing configured) is a
+        configuration problem: as in the provider router, no other model is used to work around
+        it. The answer is "no valid answer" and the investigation is kept for ``resume`` (D3).
+        ``LLMTemporarilyUnavailableError`` (no provider left for now) propagates: the caller keeps
+        the investigation as INTERRUPTED, to be resumed later.
         """
         request = list(state.messages)
         schema = AnswerDraft.model_json_schema()
-        for attempt in range(2):
+        rejected = ""
+        for attempt in range(FINAL_ANSWER_ATTEMPTS):
             try:
                 reply = self._chat(
                     state, request, self._tools.specs(), response_format=schema, stage="final answer"
                 )
+            except LLMTemporarilyUnavailableError:
+                raise  # transient: interrupted and kept, never reported as a failed answer
             except LLMStructuredOutputError as exc:
-                return self._recover_final_answer(state, schema, exc)
+                reason = f"error code {exc.code}" if exc.code else "structured output failed"
+                return self._recover_final_answer(state, schema, reason, error_code=exc.code)
+            except LLMUnavailableError as exc:  # permanent: never worked around with another model
+                return self._not_usable(state, exc)
+            except LLMResponseError as exc:
+                return self._recover_final_answer(
+                    state, schema, "unusable reply", error_type=type(exc).__name__
+                )
             try:
                 return AnswerDraft.model_validate(json.loads(reply.message.content)), None
             except (json.JSONDecodeError, ValidationError) as exc:
@@ -608,6 +647,7 @@ class InvestigationAgent:
                     if reply.done_reason == "length"
                     else f"it was not valid: {str(exc)[:300]}"
                 )
+                rejected = type(exc).__name__
                 request = [
                     *request,
                     ChatMessage(role="assistant", content=reply.message.content[:2000]),
@@ -617,31 +657,63 @@ class InvestigationAgent:
                         f"{FINAL_INSTRUCTION} Return only the JSON object.",
                     ),
                 ]
-        return None, None
+        # D2: every reply was rejected. Recovery runs from the evidence transcript itself, without
+        # the rejected replies, and reports the outcome; it never turns a bad reply into an answer.
+        return self._recover_final_answer(state, schema, "invalid answer", error_type=rejected)
 
     def _recover_final_answer(
-        self, state: InvestigationState, schema: dict[str, Any], failure: LLMStructuredOutputError
+        self,
+        state: InvestigationState,
+        schema: dict[str, Any],
+        reason: str,
+        *,
+        error_code: str | None = None,
+        error_type: str | None = None,
     ) -> tuple[AnswerDraft | None, str | None]:
-        """The provider could not generate the structured answer (e.g. Groq's HTTP 400
-        ``json_validate_failed``). The investigation is complete: its messages, tool results and
+        """The investigating model could not write the structured answer. ``reason`` is a fixed
+        phrase (never provider text): an error code, "structured output failed", "invalid answer"
+        or "unusable reply". The investigation is complete: its messages, tool results and
         evidence IDs are kept as they are, and no tool is offered or run again.
 
         1. one retry on the same model, with a simpler instruction appended (same schema);
         2. then, if one is configured, the finalizer writes the answer from the same messages;
         3. otherwise (or if that fails too) no answer: the caller reports it, never inventing one.
 
+        Bounded: at most one request per step, no loop. If the simpler retry finds the model
+        permanently unusable (``LLMUnavailableError``: a configuration problem), the finalizer is
+        NOT used to work around it (``_not_usable``). If a step failed only because a provider is
+        temporarily unavailable and no answer was written, that ``LLMTemporarilyUnavailableError``
+        is raised so the caller keeps the investigation as INTERRUPTED (transient, retry later)
+        rather than reporting a failed answer.
+
         Every answer still goes through the agent's citation and timestamp validation.
         """
         primary = self._model.name
-        reason = f"error code {failure.code}" if failure.code else "structured output failed"
+        transient: LLMTemporarilyUnavailableError | None = None
+
+        def attempt(model: ChatModel, stage: str) -> tuple[AnswerDraft | None, str]:
+            nonlocal transient
+            try:
+                return self._finalize_once(state, model, request, schema, stage)
+            except LLMTemporarilyUnavailableError as exc:
+                transient = exc
+                return None, "temporarily unavailable"
+
         log.warning(
-            "analyst final answer could not be generated; retrying once with a simpler request",
-            extra={**state.context, "model": primary, "error_code": failure.code},
+            "analyst final answer could not be generated; recovering from the same evidence",
+            extra={
+                **state.context,
+                "model": primary,
+                "reason": reason,
+                "error_code": error_code,
+                "error_type": error_type,
+            },
         )
         request = [*state.messages, ChatMessage(role="user", content=SIMPLE_FINAL_INSTRUCTION)]
-        draft, problem = self._finalize_once(
-            state, self._model, request, schema, "final answer (simpler retry)"
-        )
+        try:
+            draft, problem = attempt(self._model, "final answer (simpler retry)")
+        except LLMUnavailableError as exc:  # permanent: no other model is used to work around it
+            return self._not_usable(state, exc, f"{primary}: {reason}; simpler retry: model unavailable")
         if draft is not None:
             state.notices.append(
                 f"{primary} could not generate the structured answer ({reason}); a simpler retry "
@@ -655,9 +727,10 @@ class InvestigationAgent:
                 "analyst final answer: handing finalization to the fallback model",
                 extra={**state.context, "model": primary, "finalizer": finalizer.name},
             )
-            draft, problem = self._finalize_once(
-                state, finalizer, request, schema, "final answer (finalizer)"
-            )
+            try:
+                draft, problem = attempt(finalizer, "final answer (finalizer)")
+            except LLMUnavailableError as exc:  # the finalizer's own configuration problem
+                draft, problem = None, str(exc)[:200]
             if draft is not None:
                 state.notices.append(
                     f"{primary} could not generate the structured answer ({reason}), also on a simpler "
@@ -666,11 +739,40 @@ class InvestigationAgent:
                 )
                 return draft, finalizer.name
             problems.append(f"{finalizer.name}: {problem}")
+        if transient is not None:
+            log.warning(
+                "analyst final answer: no model is available for now; keeping the investigation",
+                extra={**state.context, "model": primary},
+            )
+            raise transient
         state.notices.append(
             "No language model produced a valid final answer (" + "; ".join(problems) + "). "
             "Nothing was invented: the retrieved evidence is listed in the tool trace."
         )
         log.warning("analyst final answer failed on every model", extra={**state.context, "model": primary})
+        return None, None
+
+    def _not_usable(
+        self, state: InvestigationState, exc: LLMUnavailableError, problem: str | None = None
+    ) -> tuple[None, None]:
+        """The investigating model is permanently unusable for the final answer (rejected key,
+        missing model, nothing configured). The provider router never switches providers for
+        these errors, because another provider would only hide a configuration problem; the
+        finalizer is not used to work around them either. No answer is written: the caller keeps
+        the investigation (resumable once the configuration is fixed). The provider's message
+        is not copied into the notice; only the error type is logged."""
+        primary = self._model.name
+        log.warning(
+            "analyst final answer: the model is not usable; no other model is used for a configuration error",
+            extra={**state.context, "model": primary, "error_type": type(exc).__name__},
+        )
+        state.notices.append(
+            "No language model produced a valid final answer ("
+            + (problem or f"{primary}: model unavailable")
+            + "). This is a configuration problem (for example a rejected key or a missing model), so "
+            "no other model was used. Nothing was invented: the retrieved evidence is listed in the "
+            "tool trace."
+        )
         return None, None
 
     def _finalize_once(
@@ -681,12 +783,14 @@ class InvestigationAgent:
         schema: dict[str, Any],
         stage: str,
     ) -> tuple[AnswerDraft | None, str]:
-        """One structured-answer request WITHOUT tools: (draft, "") or (None, a short reason)."""
+        """One structured-answer request WITHOUT tools: (draft, "") or (None, a short reason).
+        ``LLMUnavailableError`` (temporary or permanent) propagates: it is not a failed answer,
+        and the caller decides what may happen next."""
         try:
             reply = self._chat(state, request, (), response_format=schema, stage=stage, model=model)
         except LLMStructuredOutputError as exc:
             return None, f"error code {exc.code}" if exc.code else "structured output failed"
-        except (LLMResponseError, LLMUnavailableError) as exc:
+        except LLMResponseError as exc:
             return None, str(exc)[:200]
         try:
             return AnswerDraft.model_validate(json.loads(reply.message.content)), ""
@@ -768,7 +872,7 @@ class InvestigationAgent:
                 "The model did not request any evidence tool for this question; only the mission "
                 "summary retrieved by AEGIS was available to it."
             )
-        extra_notes = [n for n in (state.budget_note, state.interruption) if n]
+        extra_notes = [n for n in (state.budget_note, state.round_limit_note, state.interruption) if n]
         simulated = self._simulated(results)
         scope: RecommendationsScope = "NONE"
         retrieved = self._retrieved(state, snippets)
@@ -943,12 +1047,12 @@ class InvestigationAgent:
                 )
             )
         failed = {t.tool for t in state.trace if not t.ok} - {t.tool for t in state.trace if t.ok}
-        if state.budget_note or state.interruption or failed:
+        if state.budget_note or state.round_limit_note or state.interruption or failed:
             caps.append(
                 (
                     CAP_INCOMPLETE,
-                    "The investigation was incomplete (tool budget reached, interrupted, or a "
-                    "tool call failed and was not recovered).",
+                    "The investigation was incomplete (tool budget or round limit reached, interrupted, "
+                    "or a tool call failed and was not recovered).",
                 )
             )
         if state.tool_calls == 0:
