@@ -1,12 +1,61 @@
+# AEGIS theme (UI-1): tokens from src/aegis/interfaces/dashboard/styles/tokens.py; see docs/UI_TRANSFORMATION.md.
 [theme]
 base = "dark"
-primaryColor = "#3ddcff"
-backgroundColor = "#070b14"
-secondaryBackgroundColor = "#0e1626"
-textColor = "#e8eef8"
+primaryColor = "#C9A45C"
+backgroundColor = "#0D0E10"
+secondaryBackgroundColor = "#1A1C1F"
+textColor = "#ECE8E1"
+linkColor = "#D9B97A"
+borderColor = "#2A2C30"
+showWidgetBorder = true
+baseRadius = "4px"
+baseFontSize = 14
+font = "Inter, 'Segoe UI', system-ui, sans-serif"
+headingFont = "Inter, 'Segoe UI', system-ui, sans-serif"
+headingFontWeights = 600
+codeFont = "'JetBrains Mono', Consolas, monospace"
+codeBackgroundColor = "#141518"
+dataframeBorderColor = "#2A2C30"
+dataframeHeaderBackgroundColor = "#1A1C1F"
+dataframeHeaderTextColor = "#A8A39A"
+chartCategoricalColors = ["#8FA3B8", "#B9AF9C", "#7E9C8F", "#9C93B4", "#C7C2B8", "#6F8294"]
+
+[theme.sidebar]
+backgroundColor = "#111214"
+secondaryBackgroundColor = "#1A1C1F"
+borderColor = "#2A2C30"
+
+[[theme.fontFaces]]
+family = "Inter"
+url = "app/static/fonts/inter-latin-400-normal.woff2"
+weight = 400
+[[theme.fontFaces]]
+family = "Inter"
+url = "app/static/fonts/inter-latin-500-normal.woff2"
+weight = 500
+[[theme.fontFaces]]
+family = "Inter"
+url = "app/static/fonts/inter-latin-600-normal.woff2"
+weight = 600
+[[theme.fontFaces]]
+family = "JetBrains Mono"
+url = "app/static/fonts/jetbrains-mono-latin-400-normal.woff2"
+weight = 400
+[[theme.fontFaces]]
+family = "JetBrains Mono"
+url = "app/static/fonts/jetbrains-mono-latin-500-normal.woff2"
+weight = 500
+[[theme.fontFaces]]
+family = "JetBrains Mono"
+url = "app/static/fonts/jetbrains-mono-latin-600-normal.woff2"
+weight = 600
+
+[client]
+toolbarMode = "minimal"
 
 [server]
 headless = true
+enableStaticServing = true
 
 [browser]
 gatherUsageStats = false

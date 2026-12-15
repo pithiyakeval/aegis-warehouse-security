@@ -144,7 +144,9 @@ def test_warehouse_map_inspect_filters_the_command_center(app):
 
 
 def test_review_note_and_acknowledgement_are_persisted_with_an_audit_trail(app):
-    """Replaces the old session-only review test: review actions now write to the database."""
+    """Review actions on scripted session incidents are recorded with an audit trail in the
+    SIMULATION review store (in memory for this browser session, UI-1); see
+    test_review_isolation.py for the proof that they never reach the configured database."""
     from aegis.application.incidents import get_incident
     from aegis.domain.incidents.review import AuditAction, ReviewStatus, incident_reference
 

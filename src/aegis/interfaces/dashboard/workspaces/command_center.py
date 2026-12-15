@@ -105,7 +105,7 @@ def render(ctx: DashboardContext) -> None:
                 here = [i for i in incidents if i.location == place]
                 worst = max(here, key=lambda i: int(i.level)).level.name if here else None
                 badge = '<span class="drone-badge">DRONE HERE</span>' if last and last.location == place else ""
-                body = (f'<div class="kpi{" sel" if ss.loc == place else ""}" style="--accent:{ACCENT}">'
+                body = (f'<div class="kpi{" sel" if ss.loc == place else ""}" style="--accent-c:{ACCENT}">'
                         f'<div class="lbl"><span>📍 {place}</span><span>{esc(ZONE_NAME[place])}</span></div>'
                         f'<div class="valrow"><div class="val">{obs_n}</div>{badge}</div>'
                         f'<div class="note">observations recorded</div>'

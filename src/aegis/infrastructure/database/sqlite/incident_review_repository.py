@@ -6,6 +6,7 @@ Rows are re-validated into domain models on read (a corrupt row raises
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
@@ -48,6 +49,19 @@ class SQLiteIncidentReviewRepository:
         rows = self._db.query("SELECT * FROM incident_reviews WHERE incident_reference = ?",
                               (incident_reference,))
         return self._to_review(rows[0]) if rows else None
+
+    def get_many(self, incident_references: Sequence[str]) -> dict[str, IncidentReview]:
+        """The reviews of many incidents, one statement per chunk of 500. Incidents that were
+        never reviewed are absent from the result (their status is NEW)."""
+        found: dict[str, IncidentReview] = {}
+        unique = list(dict.fromkeys(incident_references))
+        for start in range(0, len(unique), 500):
+            chunk = unique[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            for r in self._db.query(f"SELECT * FROM incident_reviews WHERE incident_reference IN ({marks})",
+                                    tuple(chunk)):
+                found[r["incident_reference"]] = self._to_review(r)
+        return found
 
     def save(self, review: IncidentReview, expected_version: int, audit: AuditEvent) -> IncidentReview:
         now = self.now()

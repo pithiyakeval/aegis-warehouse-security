@@ -171,6 +171,10 @@ class CorrelationRepository(Protocol):
 class IncidentReviewRepository(Protocol):
     def get(self, incident_reference: str) -> IncidentReview | None: ...
 
+    def get_many(self, incident_references: Sequence[str]) -> dict[str, IncidentReview]:
+        """Reviews of many incidents in one read; never-reviewed incidents are absent."""
+        ...
+
     def save(self, review: IncidentReview, expected_version: int, audit: AuditEvent) -> IncidentReview:
         """Store the review and its audit event in ONE transaction.
 
@@ -237,10 +241,20 @@ class EvidenceRepository(Protocol):
 
     def analysis_header(self, mission_id: str) -> AnalysisHeader | None: ...
 
+    def analysis_headers(self, mission_ids: Sequence[str]) -> dict[str, AnalysisHeader]:
+        """Headers of many missions in one read; missions without an analysis are absent."""
+        ...
+
     def incidents(self, mission_id: str, *, min_level: Level | None = None,
                   auto_status: IncidentAutoStatus | None = None,
                   limit: int = DEFAULT_PAGE_SIZE, offset: int = 0) -> Page[MissionIncidentRecord]:
         """Incidents of a mission in opening order."""
+        ...
+
+    def incidents_for_missions(
+        self, mission_ids: Sequence[str]
+    ) -> dict[str, tuple[MissionIncidentRecord, ...]]:
+        """Every incident of each mission, in opening order (a bounded number of reads in total)."""
         ...
 
     def incident(self, incident_id: str) -> MissionIncidentRecord | None: ...

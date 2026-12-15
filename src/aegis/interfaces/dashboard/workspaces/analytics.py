@@ -16,7 +16,7 @@ from aegis.interfaces.dashboard.components.charts import (
     zone_incidents_chart,
 )
 from aegis.interfaces.dashboard.components.tables import show_table
-from aegis.interfaces.dashboard.constants import LOCATIONS, OBJECT_TYPES
+from aegis.interfaces.dashboard.constants import ACCENT, LOCATIONS, OBJECT_TYPES
 from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.formatting import inc_id
 from aegis.interfaces.dashboard.services import event_rows, mission_rows
@@ -57,7 +57,7 @@ def render(ctx: DashboardContext) -> None:
     with left:
         section("Detection distribution", "Objects read from observations, by type")
         det_df = pd.DataFrame([{"Object type": t, "Detections": detections.get(t, 0)} for t in OBJECT_TYPES])
-        _chart(bar_chart(det_df, "Object type", "Detections", "#4cc9f0", sort=list(OBJECT_TYPES)),
+        _chart(bar_chart(det_df, "Object type", "Detections", ACCENT, sort=list(OBJECT_TYPES)),
                "No detections in this session.")
     with right:
         section("Incidents by location", "Incident count at each configured location")

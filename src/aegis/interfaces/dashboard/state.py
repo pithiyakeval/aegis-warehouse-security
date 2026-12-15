@@ -1,9 +1,19 @@
 """Dashboard session state: defaults, the current pipeline, stores and UI callbacks.
 
 ``st.session_state`` is local to one browser session. The observation pipeline is
-always in memory (a scripted demo replay). The mission store and the incident
-review store use ``AEGIS_DATABASE_PATH``: a SQLite file if it is set (records
-outlive the session), otherwise an in-memory database for this session only.
+always in memory (a scripted demo replay). The mission store uses the configured
+database (Turso, or the SQLite file ``AEGIS_DATABASE_PATH``).
+
+Reviews (UI-1):
+- Reviews of the scripted session incidents (Incident center) go to an in-memory
+  store that lives for this browser session only (``review_store``). They never
+  reach the configured database.
+- Reviews already stored in the configured database are read only, through
+  ``stored_reviews`` (no write method) and the evidence reader.
+
+Stored evidence for Incident Intelligence is read through ``evidence_reader``, a
+per-session cache that is re-read only when the operator presses Refresh
+(``refresh_data``) or a mission is changed from this session.
 
 Navigation: ``ss.nav`` holds the workspace title. Writing a different title to it
 (in a callback, or a test) asks ``app.py`` to switch to that workspace; the sidebar
@@ -27,20 +37,23 @@ from aegis.application.ingestion import SecurityPipeline
 from aegis.application.video import IngestOutcome
 from aegis.bootstrap.container import (
     IncidentReviews,
+    StoredReviewActivity,
     VideoIntelligence,
     build_analyst,
     build_chat_model,
     build_demo_pipeline,
+    build_evidence_service,
     build_frame_insights,
     build_incident_reviews,
     build_video_intelligence,
     demo_observations,
 )
-from aegis.core.config import Settings
+from aegis.core.config import IN_MEMORY_DATABASE, Settings
 from aegis.core.exceptions import AegisError, LLMUnavailableError
 from aegis.domain.llm import ModelStatus
 from aegis.domain.security_rules.entities import DEFAULT, RuleConfig
 from aegis.interfaces.dashboard.constants import PAGES, VIEW_TITLE
+from aegis.interfaces.dashboard.evidence_reader import EvidenceReader
 
 ss = st.session_state
 
@@ -181,10 +194,41 @@ def frame_insights() -> FrameInsights:
 
 
 def review_store() -> IncidentReviews:
-    """Incident review store (same database setting as the mission store)."""
+    """The SIMULATION review store: reviews of the scripted session incidents, held in memory
+    for this browser session only. It never opens the configured database, so nothing done
+    in the Incident center can change a stored review."""
     if "reviews" not in ss:
-        ss.reviews = build_incident_reviews(settings())
+        ss.reviews = build_incident_reviews(settings(), database_path=IN_MEMORY_DATABASE)
     return cast(IncidentReviews, ss.reviews)
+
+
+def stored_reviews() -> StoredReviewActivity:
+    """Reviews stored in the configured database: read only (recent activity and status counts)."""
+    store = video_store()
+    if ss.get("_stored_reviews_for") is not store:
+        ss.stored_reviews, ss._stored_reviews_for = StoredReviewActivity(store), store
+    return cast(StoredReviewActivity, ss.stored_reviews)
+
+
+def evidence_reader() -> EvidenceReader:
+    """The per-session cached reader of stored evidence (Incident Intelligence, status strip)."""
+    store = video_store()
+    if ss.get("_reader_for") is not store:
+        ss.evidence_reader, ss._reader_for = EvidenceReader(build_evidence_service(store)), store
+    return cast(EvidenceReader, ss.evidence_reader)
+
+
+def invalidate_evidence() -> None:
+    """Forget cached stored evidence (after Refresh, or after this session changed a mission)."""
+    reader = ss.get("evidence_reader")
+    if reader is not None:
+        cast(EvidenceReader, reader).invalidate()
+
+
+def refresh_data() -> None:
+    """Refresh callback: re-read stored evidence and re-probe the analyst on this run."""
+    invalidate_evidence()
+    ss.pop("_llm_status", None)
 
 
 def reviews() -> IncidentReviewService:
@@ -228,6 +272,7 @@ def load_demo_mission() -> None:
     except AegisError as exc:
         ss.vi_error = str(exc)
         return
+    invalidate_evidence()
     ss.vi_mission = report.mission.mission_id
     ss.flash = (f"Simulated demo mission loaded · {report.frames[IngestOutcome.INSERTED]} new frame(s), "
                 f"{report.telemetry.inserted} new telemetry record(s)")
@@ -239,6 +284,7 @@ def remove_demo_mission() -> None:
     except AegisError as exc:
         ss.vi_error = str(exc)
         return
+    invalidate_evidence()
     ss.pop("vi_mission", None)
     ss.flash = "Simulated demo mission removed" if removed else "No demo mission to remove"
 
@@ -249,4 +295,5 @@ def correlate_mission(mission_id: str) -> None:
     except AegisError as exc:
         ss.vi_error = str(exc)
         return
+    invalidate_evidence()
     ss.flash = f"Telemetry correlation re-run for {report.frames} frame(s)"

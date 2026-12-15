@@ -40,6 +40,7 @@ from aegis.interfaces.dashboard.state import (
     ss,
     video_store,
 )
+from aegis.interfaces.dashboard.styles.tokens import CHART_CATEGORICAL
 
 TIMELINE_PAGE = 500
 TELEMETRY_LIMIT = 1000
@@ -282,7 +283,8 @@ def _telemetry(store: VideoIntelligence, summary: MissionSummary) -> None:
     c[0].metric("Telemetry records", page.total)
     c[1].metric("Records with a position", sum(r.has_position for r in records))
     c[2].metric("Records with missing values", sum(bool(r.missing_fields) for r in records))
-    charts = (("Battery %", "#34d399"), ("Altitude (m)", "#3ddcff"), ("Speed (m/s)", "#ffd166"))
+    charts = (("Battery %", CHART_CATEGORICAL[2]), ("Altitude (m)", CHART_CATEGORICAL[0]),
+              ("Speed (m/s)", CHART_CATEGORICAL[1]))
     for col, (column, colour) in zip(st.columns(3), charts, strict=True):
         with col:
             st.markdown(f"**{column}**")

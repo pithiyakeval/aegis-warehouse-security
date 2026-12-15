@@ -12,7 +12,7 @@ timeline of a long mission is never loaded whole.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import datetime
 from typing import Any, TypeVar
 
@@ -167,6 +167,15 @@ _ANALYSIS_KINDS = frozenset({EventKind.DETECTION, EventKind.RULE_HIT, EventKind.
                              EventKind.NOTIFICATION, EventKind.INCIDENT_CLOSED})
 
 
+IN_CHUNK = 500          # bound on the parameters of one IN (...) list
+
+
+def _chunks(values: Sequence[str]) -> Iterator[list[str]]:
+    unique = list(dict.fromkeys(values))
+    for start in range(0, len(unique), IN_CHUNK):
+        yield unique[start:start + IN_CHUNK]
+
+
 class SQLiteEvidenceRepository:
     def __init__(self, db: SQLiteDatabase) -> None:
         self._db = db
@@ -200,16 +209,30 @@ class SQLiteEvidenceRepository:
         return None                       # session-scoped kinds are never persisted
 
     # ------------------------------------------------------------------ analysis
+    _HEADER_SELECT = (
+        "SELECT a.*,"
+        " (SELECT COUNT(*) FROM incident_notifications n WHERE n.mission_id = a.mission_id) AS n_notes,"
+        " (SELECT COUNT(*) FROM rule_hit_basis b JOIN rule_hits h ON h.hit_id = b.hit_id"
+        "   WHERE h.mission_id = a.mission_id) AS n_basis"
+        " FROM mission_analyses a")
+
     def analysis_header(self, mission_id: str) -> AnalysisHeader | None:
-        rows = self._db.query(
-            "SELECT a.*,"
-            " (SELECT COUNT(*) FROM incident_notifications n WHERE n.mission_id = a.mission_id) AS n_notes,"
-            " (SELECT COUNT(*) FROM rule_hit_basis b JOIN rule_hits h ON h.hit_id = b.hit_id"
-            "   WHERE h.mission_id = a.mission_id) AS n_basis"
-            " FROM mission_analyses a WHERE a.mission_id = ?", (mission_id,))
-        if not rows:
-            return None
-        r = rows[0]
+        rows = self._db.query(f"{self._HEADER_SELECT} WHERE a.mission_id = ?", (mission_id,))
+        return self._header(rows[0]) if rows else None
+
+    def analysis_headers(self, mission_ids: Sequence[str]) -> dict[str, AnalysisHeader]:
+        """The analysis headers of many missions in one statement per chunk (missions without an
+        analysis are absent from the result)."""
+        found: dict[str, AnalysisHeader] = {}
+        for chunk in _chunks(mission_ids):
+            marks = ",".join("?" * len(chunk))
+            for r in self._db.query(f"{self._HEADER_SELECT} WHERE a.mission_id IN ({marks})", tuple(chunk)):
+                found[r["mission_id"]] = self._header(r)
+        return found
+
+    @staticmethod
+    def _header(r: sqlite3.Row) -> AnalysisHeader:
+        mission_id = r["mission_id"]
         return _build(AnalysisHeader, {
             "mission_id": r["mission_id"], "analysis_version": r["analysis_version"],
             "config_fingerprint": r["config_fingerprint"], "evidence_fingerprint": r["evidence_fingerprint"],
@@ -252,6 +275,21 @@ class SQLiteEvidenceRepository:
         rows = self._db.query(f"SELECT * FROM mission_incidents WHERE {clause} ORDER BY ordinal"
                               " LIMIT ? OFFSET ?", (*args, limit, offset))
         return Page(tuple(self._incidents_from(rows)), total, limit, offset)
+
+    def incidents_for_missions(
+        self, mission_ids: Sequence[str]
+    ) -> dict[str, tuple[MissionIncidentRecord, ...]]:
+        """Every incident of many missions, in opening order per mission: two statements per chunk
+        (incidents, then their evidence hit IDs) instead of two per mission."""
+        found: dict[str, list[MissionIncidentRecord]] = {m: [] for m in mission_ids}
+        for chunk in _chunks(mission_ids):
+            marks = ",".join("?" * len(chunk))
+            rows = self._db.query(f"SELECT * FROM mission_incidents WHERE mission_id IN ({marks})"
+                                  " ORDER BY mission_id, ordinal", tuple(chunk))
+            for start in range(0, len(rows), IN_CHUNK):
+                for record in self._incidents_from(rows[start:start + IN_CHUNK]):
+                    found[record.mission_id].append(record)
+        return {m: tuple(items) for m, items in found.items()}
 
     def incident(self, incident_id: str) -> MissionIncidentRecord | None:
         rows = self._db.query("SELECT * FROM mission_incidents WHERE incident_id = ?", (incident_id,))

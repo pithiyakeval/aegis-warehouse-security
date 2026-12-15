@@ -25,7 +25,7 @@ from aegis.interfaces.dashboard.constants import LEVELS, NAVIGATION
 from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.formatting import ts_short, utc
 from aegis.interfaces.dashboard.health import platform_status
-from aegis.interfaces.dashboard.state import navigate, pick_incident, reviews, video_store
+from aegis.interfaces.dashboard.state import navigate, pick_incident, reviews, stored_reviews, video_store
 
 RECENT = 6
 
@@ -52,14 +52,16 @@ def render(ctx: DashboardContext) -> None:
         if not others:
             continue
         st.caption(group.upper())
-        for col, w in zip(st.columns(4), others, strict=False):
-            col.button(f"{w.title} ↗", key=f"go_{w.url_path}", width="stretch", help=w.summary,
-                       on_click=navigate, args=(w.title,))
+        for start in range(0, len(others), 4):          # rows of four: every workspace gets its shortcut
+            for col, w in zip(st.columns(4), others[start:start + 4], strict=False):
+                col.button(f"{w.display} ↗", key=f"go_{w.url_path}", width="stretch", help=w.summary,
+                           on_click=navigate, args=(w.title,))
 
-    section("Recent activity", "Pipeline notifications (site time) and operator actions (UTC)")
+    section("Recent activity", "Session notifications (site time) and stored operator actions (UTC)")
     a, b = st.columns(2)
     with a:
-        st.markdown("**Latest owner notifications**")
+        st.markdown('**Latest owner notifications** <span class="prov session">Session</span>'
+                    '<span class="prov simulated">Simulated</span>', unsafe_allow_html=True)
         notes = [n for f in ctx.pipeline.frames for n in f.notifications]
         if not notes:
             empty("Load the scripted day or send an observation from the sidebar.",
@@ -67,13 +69,15 @@ def render(ctx: DashboardContext) -> None:
         for n in notes[-RECENT:][::-1]:
             notification_item(n)
     with b:
-        st.markdown("**Latest operator actions**")
-        actions = reviews().recent_activity(RECENT)
+        st.markdown('**Latest stored operator actions** <span class="prov">Stored</span>'
+                    '<span class="prov readonly">Read only</span>', unsafe_allow_html=True)
+        actions = stored_reviews().recent_activity(RECENT)
         if not actions:
-            empty("Open an incident in the Incident center to acknowledge it, assign it or add a note.",
-                  why="No incident has been reviewed yet.")
+            empty("Stored reviews are read only in this build. Reviews of scripted session incidents are held in "
+                  "this browser session only and are listed in Session Incidents.",
+                  why="No stored operator action.")
         for e in actions:
-            st.markdown(f'<div class="nitem" style="--c:#3ddcff"><div class="nh"><b>{esc(e.action.value)}</b>'
+            st.markdown(f'<div class="nitem" style="--c:var(--text-secondary)"><div class="nh"><b>{esc(e.action.value)}</b>'
                         f'<span>{esc(utc(e.created_at))}</span><span>by {esc(e.actor)}</span></div>'
                         f'<div class="na">{esc(e.incident_reference)} · {esc(e.detail)}</div></div>',
                         unsafe_allow_html=True)

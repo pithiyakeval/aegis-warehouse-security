@@ -28,6 +28,7 @@ from aegis.core.config import IN_MEMORY_DATABASE, Settings
 from aegis.core.exceptions import ConfigurationError, LLMUnavailableError
 from aegis.domain.evidence import EvidenceKind
 from aegis.domain.incidents.correlation import IncidentManager
+from aegis.domain.incidents.review import AuditEvent, ReviewStatus
 from aegis.domain.observations import Observation
 from aegis.domain.security_rules.entities import DEFAULT, RuleConfig
 from aegis.domain.video import MissionRecording
@@ -58,6 +59,7 @@ __all__ = [
     "LATEST_SCHEMA_VERSION",
     "SCRIPTED_MISSION_ID",
     "IncidentReviews",
+    "StoredReviewActivity",
     "VideoIntelligence",
     "build_analyst",
     "build_analyst_tools",
@@ -306,6 +308,25 @@ def build_evidence_service(video: VideoIntelligence) -> EvidenceService:
     return EvidenceService(SQLiteMissionRepository(db), SQLiteVideoFrameRepository(db),
                            SQLiteTelemetryRepository(db), SQLiteCorrelationRepository(db),
                            SQLiteEvidenceRepository(db), SQLiteIncidentReviewRepository(db))
+
+
+class StoredReviewActivity:
+    """Read-only view of the stored incident reviews: recent audit events and status counts.
+
+    It wraps the review repository over a mission store's connection and exposes no write
+    method, so a caller holding it cannot change a stored review.
+    """
+
+    def __init__(self, video: VideoIntelligence) -> None:
+        self._repository = SQLiteIncidentReviewRepository(video._database)
+        self.database_path = video.database_path
+        self.is_persistent = video.is_persistent
+
+    def recent_activity(self, limit: int = 20) -> list[AuditEvent]:
+        return self._repository.recent_audit(limit)
+
+    def status_counts(self) -> dict[ReviewStatus, int]:
+        return self._repository.status_counts()
 
 
 # ---------------------------------------------------------------- mission security analysis

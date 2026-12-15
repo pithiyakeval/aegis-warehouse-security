@@ -12,12 +12,21 @@ where AEGIS depends on it:
 - ``PRAGMA user_version = N`` is refused (it is read-only on Turso Cloud);
 - pipeline ``execute``, ``batch`` (with ``ok`` step conditions) and ``sequence`` requests
   are answered in the protocol's JSON shapes (PROTOCOL.md sections 6.1-6.3);
-- errors carry SQLite result codes, so constraint failures classify as IntegrityError.
+- errors carry SQLite result codes, so constraint failures classify as IntegrityError;
+- with ``read_only_token`` set, only reads are accepted (SELECT/WITH/EXPLAIN and PRAGMA
+  reads); everything else, including ``PRAGMA foreign_keys = ON`` and BEGIN, is refused,
+  as Turso refuses it for a read-only token;
+- ``fail_when(sql, args)`` loses a request before its statement runs, and
+  ``lose_response_when(sql, args)`` after it ran (a COMMIT is then stored, but the client
+  never hears so); either way the stream dies with ``transport_error`` as the message;
+- ``echo_values_in_errors`` makes error messages repeat the statement's parameters (the
+  real server does not; it proves the adapter's diagnostics remove them anyway).
 """
 from __future__ import annotations
 
 import sqlite3
 import urllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -35,9 +44,9 @@ URL = "libsql://aegis-test.example.turso.io"
 TOKEN = "test-token-not-a-secret"
 
 
-def _server_error(exc: sqlite3.Error) -> ServerError:
+def _server_error(exc: sqlite3.Error, echoed: Any = None) -> ServerError:
     code = "SQLITE_CONSTRAINT" if isinstance(exc, sqlite3.IntegrityError) else "SQLITE_ERROR"
-    return ServerError(str(exc), code=code)
+    return ServerError(str(exc) if echoed is None else f"{exc} (values: {echoed!r})", code=code)
 
 
 def _statements(script: str) -> list[str]:
@@ -51,6 +60,13 @@ def _statements(script: str) -> list[str]:
     return out
 
 
+def _is_read(normalised_sql: str) -> bool:
+    keyword = normalised_sql.split(" ", 1)[0].split("(", 1)[0]
+    if keyword == "pragma":
+        return "=" not in normalised_sql and "(" not in normalised_sql
+    return keyword in ("select", "with", "explain")
+
+
 @dataclass
 class FakeTurso:
     path: str
@@ -61,6 +77,11 @@ class FakeTurso:
     fail_next: list[str] = field(default_factory=list)       # SQL prefixes: next request fails in transport
     refuse_sql: list[str] = field(default_factory=list)      # SQL substrings the server rejects
     ignore_foreign_keys_pragma: bool = False                 # a server that silently ignores it
+    read_only_token: bool = False                            # the token only allows reads
+    transport_error: str = "request failed: timed out"       # message of every lost request
+    fail_when: Callable[[str, tuple[Any, ...]], bool] | None = None           # lost before it runs
+    lose_response_when: Callable[[str, tuple[Any, ...]], bool] | None = None  # lost after it ran
+    echo_values_in_errors: bool = False
 
     def expire_streams(self) -> None:
         """Every open stream expires (as after ~10 s idle on Turso)."""
@@ -104,10 +125,14 @@ class FakeSession:
         for prefix in list(self.server.fail_next):
             if sql.lstrip().upper().startswith(prefix):
                 self.server.fail_next.remove(prefix)
-                if self.conn is not None:
-                    self.conn.close()
-                    self.conn = None
-                raise ProtocolError("request failed: timed out")
+                self._drop_stream()
+                raise ProtocolError(self.server.transport_error)
+
+    def _drop_stream(self) -> None:
+        """The stream dies: the server rolls back whatever transaction it had open."""
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
 
     @property
     def autocommit(self) -> bool:
@@ -116,6 +141,8 @@ class FakeSession:
     def _run(self, conn: sqlite3.Connection, sql: str, args: list[Any] | None,
              named: list[tuple[str, Any]] | None) -> sqlite3.Cursor:
         normalised = " ".join(sql.split()).casefold()
+        if self.server.read_only_token and not _is_read(normalised):
+            raise ServerError("Authorization forbidden: the token is read-only", code="SQLITE_AUTH")
         if normalised.startswith("pragma user_version") and "=" in normalised:
             raise ServerError("PRAGMA user_version is read-only", code="SQLITE_AUTH")
         if self.server.ignore_foreign_keys_pragma and normalised.startswith("pragma foreign_keys ="):
@@ -124,10 +151,18 @@ class FakeSession:
             if refused in sql:
                 raise ServerError(f"unsupported statement: {refused}", code="SQLITE_ERROR")
         params: Any = dict((k.lstrip(":@$"), v) for k, v in named) if named else (args or [])
+        values = tuple(args or ()) + tuple(v for _k, v in named or ())
+        if self.server.fail_when is not None and self.server.fail_when(sql, values):
+            self._drop_stream()
+            raise ProtocolError(self.server.transport_error)
         try:
-            return conn.execute(sql, params)
+            cursor = conn.execute(sql, params)
         except sqlite3.Error as exc:
-            raise _server_error(exc) from None
+            raise _server_error(exc, params if self.server.echo_values_in_errors else None) from None
+        if self.server.lose_response_when is not None and self.server.lose_response_when(sql, values):
+            self._drop_stream()                     # it ran (a COMMIT is stored); the answer is lost
+            raise ProtocolError(self.server.transport_error)
+        return cursor
 
     # -- the two endpoints the driver uses
     def execute_stmt(self, sql: str, args: list[Any] | None = None,

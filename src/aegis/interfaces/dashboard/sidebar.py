@@ -1,5 +1,6 @@
-"""Sidebar (below the workspace navigation): last reported drone state, simulation controls,
-manual observation and rule thresholds."""
+"""Sidebar (below the workspace navigation): the Simulation Lab session controls, grouped and
+labelled: last reported (simulated) drone state, replay, manual observation and rule thresholds.
+They change only this browser session's in-memory scripted pipeline. Widget keys are unchanged."""
 from __future__ import annotations
 
 import time
@@ -16,18 +17,19 @@ from aegis.interfaces.dashboard.components.cards import esc
 from aegis.interfaces.dashboard.constants import LOCATIONS, ZONE_NAME
 from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.state import empty_pipeline, full_day_pipeline, ss, swap_pipeline
+from aegis.interfaces.dashboard.styles.tokens import COLOR
 
 
 def render_sidebar(ctx: DashboardContext) -> None:
     with st.sidebar:
-        st.divider()
-        _drone_status(ctx)
-        st.divider()
-        _simulation_controls()
-        _manual_observation(ctx)
-        _rule_thresholds()
-        st.caption("Demo dataset · 06–07 Dec 2026 · scripted text observations held in memory "
-                   "for this browser session.")
+        st.markdown('<div class="nav-group">Simulation Lab · session controls</div>', unsafe_allow_html=True)
+        with st.expander("Scripted session", expanded=False):
+            _drone_status(ctx)
+            _simulation_controls()
+            _manual_observation(ctx)
+            _rule_thresholds()
+            st.caption("Demo dataset · 06–07 Dec 2026 · scripted text observations held in memory "
+                       "for this browser session. Stored missions are not affected.")
 
 
 def _drone_status(ctx: DashboardContext) -> None:
@@ -37,7 +39,7 @@ def _drone_status(ctx: DashboardContext) -> None:
     batt = last.battery_pct if last else None
     alt = last.altitude_m if last else None
     low = batt is not None and batt < ctx.pipeline.rule_config.battery_low_pct
-    bcol = "#ffd166" if low else "#34d399"
+    bcol = COLOR["state-attention"] if low else COLOR["state-ok"]
     width = batt if batt is not None else 0
     batt_label = f"{batt:.0f}%" if batt is not None else "—"
     alt_label = f"{alt:.0f} m" if alt is not None else "—"
@@ -81,7 +83,8 @@ def _simulation_controls() -> None:
 
 def _manual_observation(ctx: DashboardContext) -> None:
     last = ctx.last
-    with st.expander("➕  Send your own observation"), st.form("inject"):
+    st.markdown('<div class="nav-group">Send your own observation</div>', unsafe_allow_html=True)
+    with st.form("inject"):
         d = st.date_input("Date", value=last.timestamp.date() if last else date(2026, 12, 7))
         t = st.time_input("Time", value=dt_time(3, 30), step=60)
         loc = st.selectbox("Drone location", LOCATIONS)
@@ -103,7 +106,8 @@ def _manual_observation(ctx: DashboardContext) -> None:
 
 
 def _rule_thresholds() -> None:
-    with st.expander("⚙️  Rule thresholds"):
+    st.markdown('<div class="nav-group">Rule thresholds</div>', unsafe_allow_html=True)
+    with st.container():
         st.slider("Loitering limit (min)", 1, 15, int(DEFAULT.loiter_minutes), key="cfg_loiter")
         st.slider("Low battery below (%)", 10, 40, DEFAULT.battery_low_pct, key="cfg_battery")
         st.slider("Night starts (hour)", 18, 23, DEFAULT.night_start_hour, key="cfg_night_start")

@@ -26,12 +26,12 @@ from aegis.interfaces.dashboard.health import (
     llm_component,
     mission_store_status,
     review_store_status,
+    simulation_review_status,
     storage_label,
 )
 from aegis.interfaces.dashboard.state import (
     empty_pipeline,
     full_day_pipeline,
-    review_store,
     settings,
     ss,
     swap_pipeline,
@@ -105,14 +105,15 @@ def render(ctx: DashboardContext) -> None:
         state = ComponentState.CONNECTED if found == LATEST_SCHEMA_VERSION else ComponentState.ERROR
         return state, f"Schema version {found} (this build expects {LATEST_SCHEMA_VERSION})."
 
-    tiles = [mission_store_status(), review_store_status(), probe("Database schema", schema)]
-    for col, tile in zip(st.columns(3), tiles, strict=True):
+    tiles = [mission_store_status(), review_store_status(), simulation_review_status(),
+             probe("Database schema", schema)]
+    for col, tile in zip(st.columns(4), tiles, strict=True):
         with col:
             status_tile(tile)
-    reviews_store = review_store()
-    st.caption(f"Missions: {storage_label(store.database_path, store.is_persistent)} · reviews: "
-               f"{storage_label(reviews_store.database_path, reviews_store.is_persistent)} · observations, "
-               "rule hits and incidents of the scripted day are always held in memory for this session.")
+    st.caption(f"Missions and stored reviews: {storage_label(store.database_path, store.is_persistent)} "
+               "(stored reviews are read only in this build) · reviews of scripted session incidents: in memory "
+               "for this browser session only · observations, rule hits and incidents of the scripted day are "
+               "always held in memory for this session.")
 
     section("Integrations", "Drone, vision and alert delivery are declared facts (none exists); the LLM is probed")
     for col, tile in zip(st.columns(4), (DRONE_LINK, VISION, llm_component(), ALERT_DELIVERY), strict=True):

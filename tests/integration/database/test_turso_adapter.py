@@ -14,7 +14,11 @@ from aegis.infrastructure.database.sqlite.schema import LATEST_VERSION, initiali
 from aegis.infrastructure.database.turso.database import (
     HTTP_TIMEOUT_S,
     METADATA_TABLE,
+    NOT_WRITTEN,
+    OUTCOME_UNKNOWN,
     TursoDatabase,
+    TursoUnavailableError,
+    describe_error,
     expected_schema,
 )
 
@@ -205,10 +209,66 @@ def test_a_write_is_refused_if_the_server_ignores_foreign_keys(db, turso):
     assert db.scalar("SELECT COUNT(*) FROM frames") == 0
 
 
-def test_opening_is_refused_if_the_server_ignores_foreign_keys(turso):
+def test_a_server_that_ignores_foreign_keys_can_be_opened_but_never_written(turso):
+    TursoDatabase(URL, TOKEN).close()            # provisioned
     turso.ignore_foreign_keys_pragma = True
-    with pytest.raises(DatabaseSchemaError, match="foreign-key"):
+    with closing(TursoDatabase(URL, TOKEN)) as db:   # opening only reads, so it is not refused...
+        assert db.scalar("SELECT COUNT(*) FROM frames") == 0
+        with pytest.raises(DatabaseSchemaError, match="Foreign-key"), db.write() as tx:
+            tx.execute(FRAME, ("dock",))         # ...but the first write is, before anything is sent
+    assert not turso.sent("dock")
+    with closing(turso.raw()) as raw:
+        assert raw.execute("SELECT COUNT(*) FROM frames").fetchone() == (0,)
+
+
+def test_opening_sends_no_foreign_key_pragma_and_the_first_write_still_enforces_them(turso):
+    TursoDatabase(URL, TOKEN).close()
+    turso.requests.clear()
+    with closing(TursoDatabase(URL, TOKEN)) as db:
+        assert not any("foreign_keys" in sql.casefold() for _kind, sql, _args in turso.requests)
+        turso.expire_streams()                   # the write runs on a fresh stream: foreign keys OFF
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"), db.write() as tx:
+            tx.execute(DETECTION, (999,))
+        assert db.scalar("SELECT COUNT(*) FROM detections") == 0
+
+
+# ---------------------------------------------------------------- read-only token
+def test_a_read_only_token_opens_a_provisioned_database_and_reads(turso):
+    with closing(TursoDatabase(URL, TOKEN)) as writer, writer.write() as tx:
+        tx.execute(FRAME, ("dock",))
+    with closing(turso.raw()) as raw:
+        before = raw.execute(SCHEMA, ("",)).fetchall()
+    turso.read_only_token = True
+    turso.requests.clear()
+    with closing(TursoDatabase(URL, TOKEN)) as db:
+        assert db.is_available()
+        assert db.scalar("PRAGMA user_version") == LATEST_VERSION
+        assert [r["location"] for r in db.query("SELECT location FROM frames")] == ["dock"]
+    assert turso.count("sequence") == 0          # no script, no DDL, no transaction
+    with closing(turso.raw()) as raw:
+        assert raw.execute(SCHEMA, ("",)).fetchall() == before
+
+
+def test_a_read_only_token_cannot_write_and_nothing_is_stored(turso):
+    TursoDatabase(URL, TOKEN).close()
+    turso.read_only_token = True
+    with closing(TursoDatabase(URL, TOKEN)) as db:
+        with pytest.raises(DatabaseUnavailableError), db.write() as tx:
+            tx.execute(FRAME, ("dock",))
+        assert not turso.sent("dock")            # refused at BEGIN: the statement was never sent
+        assert db.is_available()                 # and reads still work afterwards
+    with closing(turso.raw()) as raw:
+        assert raw.execute("SELECT COUNT(*) FROM frames").fetchone() == (0,)
+
+
+def test_a_read_only_token_on_an_empty_database_is_refused_and_provisions_nothing(turso):
+    turso.read_only_token = True
+    with pytest.raises(TursoUnavailableError) as caught:
         TursoDatabase(URL, TOKEN)
+    # Provisioning was sent, so the open cannot claim on its own that nothing was stored.
+    assert (caught.value.stage, caught.value.outcome) == ("open", OUTCOME_UNKNOWN)
+    with closing(turso.raw()) as raw:
+        assert raw.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall() == []
 
 
 def test_executemany_is_one_request_and_stops_at_the_first_failing_row(db, turso):
@@ -341,3 +401,126 @@ def test_a_definition_that_differs_is_reported_but_not_refused_or_changed(turso,
     assert warning.objects == ["index idx_missions_started"]
     with closing(turso.raw()) as raw:
         assert raw.execute(SCHEMA, ("",)).fetchall() == before
+
+
+# ---------------------------------------------------------------- secret-safe failure diagnostics
+UNAVAILABLE = "The database is unavailable or busy. Try again shortly."
+COMMIT_UNKNOWN = ("The database did not confirm the save, so it may or may not have been stored. "
+                  "Reload to check before trying again.")
+HOST = "aegis-test.example.turso.io"
+JWT = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicm8iLCJpZCI6ImFiYyJ9.c2lnbmF0dXJlLW5vdC1yZWFs"
+NEVER_SHOWN = (URL, HOST, "example.turso.io", TOKEN, "eyJ")
+
+
+def assert_secret_free(*texts):
+    for text in texts:
+        for secret in NEVER_SHOWN:
+            assert secret not in text, f"{secret!r} leaked into {text!r}"
+
+
+def logged_extras(caplog) -> str:
+    """Every log record's message and structured fields, as one text to search."""
+    return "\n".join(f"{r.getMessage()} {r.__dict__!r}" for r in caplog.records)
+
+
+def test_a_write_refused_by_a_read_only_token_says_where_and_why_without_secrets(turso, caplog):
+    TursoDatabase(URL, TOKEN).close()
+    turso.read_only_token = True
+    with closing(TursoDatabase(URL, TOKEN)) as db, caplog.at_level("INFO"), \
+            pytest.raises(DatabaseUnavailableError) as caught, db.write() as tx:
+        tx.execute(FRAME, ("dock",))
+    error = caught.value
+    assert isinstance(error, TursoUnavailableError)
+    assert str(error) == UNAVAILABLE                                   # the public message is unchanged
+    assert (error.stage, error.outcome, error.retried) == ("begin", NOT_WRITTEN, True)
+    assert error.diagnostic == ("OperationalError[SQLITE_AUTH]: Authorization forbidden: "
+                                "the token is read-only")                # the server's code survives
+    logged = [r for r in caplog.records if getattr(r, "stage", None) == "begin"]
+    assert [r.diagnostic for r in logged] == [error.diagnostic] and logged[0].levelname == "WARNING"
+    assert_secret_free(error.diagnostic, logged_extras(caplog))
+    assert not turso.sent("dock")
+
+
+def test_a_lost_request_is_described_without_urls_hosts_or_credentials(db, turso, caplog):
+    turso.transport_error = (f"request to https://{HOST}/v3/pipeline failed: rejected; Authorization: "
+                             f"Bearer {JWT}; auth_token={TOKEN}; host {HOST}; baton {'b' * 48}")
+    turso.fail_next += ["PRAGMA FOREIGN_KEYS", "PRAGMA FOREIGN_KEYS"]      # the begin, and its one retry
+    with caplog.at_level("INFO"), pytest.raises(TursoUnavailableError) as caught, db.write() as tx:
+        tx.execute(FRAME, ("dock",))
+    error = caught.value
+    assert (error.stage, error.outcome, error.retried) == ("begin", NOT_WRITTEN, True)
+    assert error.diagnostic == ("OperationalError: request to <url> failed: rejected; Authorization: "
+                                "Bearer <redacted> auth_token=<redacted> host <host>; baton <redacted>")
+    assert_secret_free(error.diagnostic, logged_extras(caplog))
+    assert "b" * 48 not in logged_extras(caplog)
+    assert db.scalar("SELECT COUNT(*) FROM frames") == 0
+
+
+def test_parameter_values_never_appear_in_a_diagnostic_even_if_the_server_echoes_them(db, turso, caplog):
+    turso.echo_values_in_errors = True
+    secret, number = "card 4111-1111-1111-1111", 987654
+    with caplog.at_level("INFO"):
+        with pytest.raises(TursoUnavailableError) as in_statement, db.write() as tx:
+            tx.execute("INSERT INTO no_such_table VALUES (?, ?)", (secret, number))
+        with pytest.raises(TursoUnavailableError) as in_batch, db.write() as tx:
+            tx.executemany("INSERT INTO no_such_table VALUES (?)", [(secret,), ("second-secret",)])
+        with pytest.raises(TursoUnavailableError) as in_read:
+            db.query("SELECT * FROM no_such_table WHERE a = :a", {"a": secret})
+    statement, batch, read = in_statement.value, in_batch.value, in_read.value
+    assert (statement.stage, statement.outcome, statement.retried) == ("statement", NOT_WRITTEN, False)
+    assert (batch.stage, read.stage, read.retried) == ("statement", "read", True)
+    for error in (statement, batch, read):
+        assert str(error) == UNAVAILABLE
+        assert error.diagnostic.startswith("OperationalError[SQLITE_ERROR]: no such table: no_such_table")
+        assert "(values: " in error.diagnostic                   # the echo was there, its values were not
+        for value in (secret, "4111", str(number), "second-secret"):
+            assert value not in error.diagnostic
+            assert value not in logged_extras(caplog)
+
+
+def test_a_commit_the_server_refused_is_a_confirmed_failure_that_stored_nothing(db, turso):
+    turso.refuse_sql.append("COMMIT")
+    with pytest.raises(TursoUnavailableError) as caught, db.write() as tx:
+        tx.execute(FRAME, ("dock",))
+    turso.refuse_sql.clear()
+    assert str(caught.value) == UNAVAILABLE
+    assert (caught.value.stage, caught.value.outcome) == ("commit", NOT_WRITTEN)
+    assert db.scalar("SELECT COUNT(*) FROM frames") == 0
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["committed-then-lost", "lost-before-commit"])
+def test_a_commit_without_an_answer_is_unknown_whether_or_not_it_was_stored(db, turso, stored):
+    is_commit = lambda sql, _args: sql.strip().upper() == "COMMIT"          # noqa: E731
+    if stored:
+        turso.lose_response_when = is_commit         # the server committed; the client never heard
+    else:
+        turso.fail_when = is_commit                  # the request died before the server ran it
+    with pytest.raises(TursoUnavailableError) as caught, db.write() as tx:
+        tx.execute(FRAME, ("dock",))
+    turso.lose_response_when = turso.fail_when = None
+    error = caught.value
+    assert str(error) == COMMIT_UNKNOWN                                    # the public message is unchanged
+    assert (error.stage, error.outcome, error.retried) == ("commit", OUTCOME_UNKNOWN, False)
+    assert db.scalar("SELECT COUNT(*) FROM frames") == (1 if stored else 0)   # only a re-read can tell
+
+
+def test_an_open_that_fails_reports_its_stage_and_logs_no_secret(turso, caplog):
+    TursoDatabase(URL, TOKEN).close()
+    turso.transport_error = f"request to https://{HOST}/v3/cursor failed: <urlopen error timed out>"
+    turso.fail_next += ["SELECT 1 FROM SQLITE_MASTER"] * 2
+    with caplog.at_level("INFO"), pytest.raises(TursoUnavailableError) as caught:
+        TursoDatabase(URL, TOKEN)
+    error = caught.value
+    assert str(error) == UNAVAILABLE
+    assert (error.stage, error.outcome, error.retried) == ("open", NOT_WRITTEN, True)
+    assert error.diagnostic == "OperationalError: request to <url> failed: <urlopen error timed out>"
+    opened = [r for r in caplog.records if r.getMessage() == "turso database could not be opened"]
+    assert len(opened) == 1 and opened[0].levelname == "ERROR" and opened[0].stage == "open"
+    assert_secret_free(logged_extras(caplog))
+
+
+def test_describe_error_keeps_the_useful_part_of_a_message():
+    error = sqlite3.OperationalError("FOREIGN KEY constraint failed near 'x''y' at token  limit")
+    assert describe_error(error) == ("OperationalError: FOREIGN KEY constraint failed near '...' "
+                                     "at token limit")
+    assert len(describe_error(sqlite3.OperationalError("word " * 200))) < 270

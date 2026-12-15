@@ -4,6 +4,7 @@ Complements test_dashboard.py: proves each sidebar destination renders its own
 content (not a blank page), that drill-downs carry their filters, and that
 filters, search, detail views, review actions and error states work.
 """
+from html import escape
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ MARKER = {
     "AI analyst": "checks every evidence ID the model cites",
     "AI copilot": "deterministic keyword retrieval", "AI agents": "Rule catalogue",
     "Analytics": "Detection distribution", "System settings": "Configuration",
+    "Incident intelligence": "No missions are stored.",
 }
 
 
@@ -86,7 +88,7 @@ def test_each_destination_renders_its_own_content(app, page):
     go(app, page)
     assert app.session_state["nav"] == app.session_state["_nav_rendered"] == page
     body = text_of(app)
-    assert f'<div class="title">{page}</div>' in body          # the header names the workspace
+    assert f'<div class="title">{escape(WORKSPACES[page].display)}</div>' in body   # the header names it
     assert MARKER[page] in body
     assert len(app.markdown) > 5                                # a real page, not an empty shell
 

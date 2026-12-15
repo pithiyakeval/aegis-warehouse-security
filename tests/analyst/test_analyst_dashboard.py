@@ -62,7 +62,8 @@ def test_without_a_model_nothing_is_answered(app: AppTest) -> None:
     assert ">NOT CONFIGURED<" in body and "AEGIS_LLM_PROVIDER=none" in body
     assert "No answer is produced without the model" in body
     assert app.button(key="an_ex_0").disabled
-    assert "LLM · NOT CONFIGURED" in body  # the header tells the truth too
+    # the global status strip tells the truth too (it replaced the header chip in UI-1)
+    assert '<span class="k">Analyst</span><b>not configured</b><span class="basis">probed</span>' in body
 
 
 def test_the_mission_can_be_analysed_from_the_workspace(app: AppTest) -> None:

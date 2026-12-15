@@ -48,7 +48,7 @@ aegis-api = "aegis.main:run_api"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"aegis.interfaces.dashboard" = ["styles/*.css"]
+"aegis.interfaces.dashboard" = ["styles/*.css", "static/fonts/*.woff2", "static/fonts/*.txt"]
 
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]

@@ -13,7 +13,7 @@ def style_levels(df: pd.DataFrame) -> Any:
     """A Styler that paints the Level/Alert columns, or the frame itself if it has none."""
     def paint(v: object) -> str:
         c = LEVEL_COLOUR.get(str(v))
-        return f"color:#fff;font-weight:700;background-color:{c}55" if c and v != "Normal" else ""
+        return f"color:{c};font-weight:600" if c and v != "Normal" else ""
     cols = [c for c in ("Level", "Alert") if c in df.columns]
     if not cols:
         return df

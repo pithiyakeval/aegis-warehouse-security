@@ -22,7 +22,15 @@ from aegis.interfaces.dashboard.components.cards import badge, empty, esc, metri
 from aegis.interfaces.dashboard.components.tables import show_table
 from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.health import fallback_summary, provider_label
-from aegis.interfaces.dashboard.state import analyst, llm_status, navigate, settings, ss, video_store
+from aegis.interfaces.dashboard.state import (
+    analyst,
+    invalidate_evidence,
+    llm_status,
+    navigate,
+    settings,
+    ss,
+    video_store,
+)
 
 # (button label, question). The four demonstration scenarios; nothing about the answers is scripted.
 EXAMPLES = [
@@ -63,6 +71,7 @@ def analyse_mission(mission_id: str) -> None:
     except AegisError as exc:
         ss.an_error = str(exc)
         return
+    invalidate_evidence()
     ss.flash = f"Deterministic security analysis of {mission_id}: {result.outcome.value.lower()}"
 
 

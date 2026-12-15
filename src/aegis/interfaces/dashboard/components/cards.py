@@ -15,6 +15,7 @@ from aegis.application.system_status import ComponentStatus
 from aegis.domain.incidents.entities import Incident, Notification
 from aegis.interfaces.dashboard.constants import ACCENT, LEVEL_COLOUR, ZONE_NAME
 from aegis.interfaces.dashboard.formatting import inc_id, ts_short
+from aegis.interfaces.dashboard.styles.tokens import SEVERITY_GLYPH
 
 
 def esc(x: object) -> str:
@@ -31,14 +32,17 @@ def card(key: str, body: str, on_click: Callable[..., None], args: tuple[Any, ..
 
 def kpi_html(label: str, value: object, note: str, icon: str, selected: bool,
              accent: str = ACCENT) -> str:
-    return (f'<div class="kpi{" sel" if selected else ""}" style="--accent:{accent}">'
+    return (f'<div class="kpi{" sel" if selected else ""}" style="--accent-c:{accent}">'
             f'<div class="lbl"><span>{esc(label)}</span><span>{icon}</span></div>'
             f'<div class="val">{esc(value)}</div><div class="note">{esc(note)}</div>'
             f'<div class="cta">{"SHOWING BELOW" if selected else "FILTER BELOW ›"}</div></div>')
 
 
 def pill(level: str) -> str:
-    return f'<span class="pill p-{esc(level)}">{esc(level)}</span>'
+    """Severity pill: glyph + label + colour (colour is never the only signal)."""
+    glyph = SEVERITY_GLYPH.get(level, "")
+    mark = f'<span aria-hidden="true">{glyph}</span>' if glyph else ""
+    return f'<span class="pill p-{esc(level)}">{mark}{esc(level)}</span>'
 
 
 def badge(state: str) -> str:

@@ -19,6 +19,7 @@ from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.formatting import ts_short
 from aegis.interfaces.dashboard.services import events_df
 from aegis.interfaces.dashboard.state import inspect_zone, navigate, pick_incident, ss, video_store
+from aegis.interfaces.dashboard.styles.tokens import COLOR
 
 ROLE = {"Gate A": "MAIN ENTRANCE", "Gate B": "VEHICLE ENTRANCE", "Zone C": "GRAIN STORAGE",
         "Zone D": "BOUNDARY AREA"}
@@ -51,7 +52,7 @@ def render(ctx: DashboardContext) -> None:
             for col, place in zip(st.columns(2), row, strict=True):
                 m = metrics[place]
                 highest = m.highest.name if m.highest else None
-                colour = LEVEL_COLOUR.get(highest or "", "#34d399")
+                colour = LEVEL_COLOUR.get(highest or "", COLOR["state-ok"])
                 tag = pill(highest) if highest else "<span class='pill p-open'>NO INCIDENT</span>"
                 body = (f'<div class="zone" style="--c:{colour}"><div style="display:flex;justify-content:'
                         f'space-between;align-items:center"><span class="eyebrow">{esc(ROLE[place])}</span>{tag}</div>'

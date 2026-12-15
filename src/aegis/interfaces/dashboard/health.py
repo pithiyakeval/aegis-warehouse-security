@@ -9,7 +9,7 @@ from aegis.application.system_status import ComponentState, ComponentStatus, dec
 from aegis.domain.llm import ModelStatus
 from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.formatting import ts_short
-from aegis.interfaces.dashboard.state import llm_status, review_store, reviews, video_store
+from aegis.interfaces.dashboard.state import llm_status, review_store, reviews, stored_reviews, video_store
 
 
 def storage_label(path: str, persistent: bool) -> str:
@@ -39,12 +39,23 @@ def mission_store_status() -> ComponentStatus:
 
 
 def review_store_status() -> ComponentStatus:
+    """Reviews stored in the configured database: read only in this build."""
     def check() -> tuple[ComponentState, str]:
-        store = review_store()
-        reviewed = sum(reviews().status_counts().values())
-        return ComponentState.CONNECTED, (f"{reviewed} incident(s) with a human review · "
+        store = stored_reviews()
+        reviewed = sum(store.status_counts().values())
+        return ComponentState.CONNECTED, (f"{reviewed} stored incident review(s), read only in this build · "
                                           f"{storage_label(store.database_path, store.is_persistent)}.")
-    return probe("Incident review store", check)
+    return probe("Stored reviews (read only)", check)
+
+
+def simulation_review_status() -> ComponentStatus:
+    """Reviews of the scripted session incidents: in memory, this browser session only."""
+    def check() -> tuple[ComponentState, str]:
+        review_store()
+        reviewed = sum(reviews().status_counts().values())
+        return ComponentState.SIMULATED, (f"{reviewed} scripted incident(s) reviewed in this session · held in "
+                                          "memory, never written to the database.")
+    return probe("Simulation reviews (this session)", check)
 
 
 DRONE_LINK = declared("Drone link", ComponentState.OFFLINE,
@@ -108,5 +119,5 @@ ALERT_DELIVERY = declared("External alert delivery", ComponentState.OFFLINE,
 
 
 def platform_status(ctx: DashboardContext) -> list[ComponentStatus]:
-    return [pipeline_status(ctx), mission_store_status(), review_store_status(),
+    return [pipeline_status(ctx), mission_store_status(), review_store_status(), simulation_review_status(),
             DRONE_LINK, VISION, llm_component(), ALERT_DELIVERY]

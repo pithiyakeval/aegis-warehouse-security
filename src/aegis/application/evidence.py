@@ -71,6 +71,7 @@ from aegis.domain.video import VideoFrame, VideoMission
 ANALYSIS_PRODUCER = "mission-analysis"
 INGESTION_PRODUCER = "video-ingestion"
 DEFAULT_DOSSIER_FRAMES = 50
+MAX_FLEET_MISSIONS = 5000
 MAX_DOSSIER_FRAMES = 200
 
 SIMULATED_PERCEPTION_NOTE = ("Detections were read from the frames' TEXT descriptions by the keyword "
@@ -151,6 +152,24 @@ class MissionEvidenceSummary(_Frozen):
     analysis: AnalysisHeader | None
     provenance: Provenance
     limitations: tuple[str, ...]
+
+
+class MissionIncidents(_Frozen):
+    """One mission with its analysis header, provenance and every incident with its review status."""
+
+    mission: VideoMission
+    analysis: AnalysisHeader | None
+    provenance: Provenance
+    limitations: tuple[str, ...]
+    incidents: tuple[IncidentSummary, ...]
+
+
+class FleetIncidents(_Frozen):
+    """Every stored mission with its incidents, read in a bounded number of statements."""
+
+    missions: tuple[MissionIncidents, ...]
+    mission_total: int                    # missions stored; more than len(missions) only if capped
+    truncated: bool
 
 
 class IncidentDossier(_Frozen):
@@ -277,6 +296,42 @@ class EvidenceService:
             items.append(IncidentSummary(incident=incident,
                                          review_status=review.status if review else ReviewStatus.NEW))
         return Page(tuple(items), page.total, page.limit, page.offset)
+
+    def fleet_incidents(self, max_missions: int = MAX_FLEET_MISSIONS) -> FleetIncidents:
+        """Every stored mission with its analysis header and incidents (each with its review status).
+
+        Batched: the missions (two statements per 1,000), then the incidents, their evidence hit
+        IDs, the reviews and the analysis headers of all of them at once (one or two statements
+        each per 500 IDs). The per-mission path (``list_incidents``) costs two statements per
+        mission plus one per incident, which on a remote database is one request each.
+        """
+        if max_missions < 1:
+            raise ValueError("max_missions must be at least 1")
+        missions: list[VideoMission] = []
+        total = 0
+        while len(missions) < max_missions:
+            page = self._missions.list_page(min(MAX_PAGE_SIZE, max_missions - len(missions)), len(missions))
+            missions.extend(page.items)
+            total = page.total
+            if not page.has_more or not page.items:
+                break
+        ids = [m.mission_id for m in missions]
+        incidents = self._evidence.incidents_for_missions(ids) if ids else {}
+        refs = [i.incident_id for items in incidents.values() for i in items]
+        reviews = self._reviews.get_many(refs) if refs else {}
+        headers = self._evidence.analysis_headers(ids) if ids else {}
+        rows = []
+        for mission in missions:
+            header = headers.get(mission.mission_id)
+            summaries = tuple(
+                IncidentSummary(incident=i, review_status=r.status if (r := reviews.get(i.incident_id))
+                                else ReviewStatus.NEW)
+                for i in incidents.get(mission.mission_id, ()))
+            rows.append(MissionIncidents(mission=mission, analysis=header,
+                                         provenance=self._provenance(mission, header),
+                                         limitations=tuple(self._limitations(mission, header)),
+                                         incidents=summaries))
+        return FleetIncidents(missions=tuple(rows), mission_total=total, truncated=len(missions) < total)
 
     def events(self, mission_id: str, query: EventQuery | None = None, *, limit: int = DEFAULT_PAGE_SIZE,
                offset: int = 0) -> Page[EvidenceEvent]:

@@ -14,14 +14,21 @@ from pathlib import Path
 
 DASHBOARD_APP = Path(__file__).resolve().parent / "interfaces" / "dashboard" / "app.py"
 
-# Same values as .streamlit/config.toml, passed explicitly so the dashboard looks
-# right whatever directory it is started from. Later arguments override these.
+# The core of the theme in .streamlit/config.toml (the design tokens in
+# interfaces/dashboard/styles/tokens.py), passed explicitly so the dashboard keeps its colours
+# whatever directory it is started from; tests/unit/test_dashboard_theme.py keeps them in step.
+# Self-hosted fonts (theme.fontFaces) cannot be passed as flags: started outside the repository
+# root, the dashboard uses the system font stack. Later arguments override these.
 STREAMLIT_FLAGS = [
     "--theme.base=dark",
-    "--theme.primaryColor=#3ddcff",
-    "--theme.backgroundColor=#070b14",
-    "--theme.secondaryBackgroundColor=#0e1626",
-    "--theme.textColor=#e8eef8",
+    "--theme.primaryColor=#C9A45C",
+    "--theme.backgroundColor=#0D0E10",
+    "--theme.secondaryBackgroundColor=#1A1C1F",
+    "--theme.textColor=#ECE8E1",
+    "--theme.linkColor=#D9B97A",
+    "--theme.borderColor=#2A2C30",
+    "--server.enableStaticServing=true",
+    "--client.toolbarMode=minimal",
     "--browser.gatherUsageStats=false",
 ]
 

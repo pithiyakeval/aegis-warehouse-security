@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aegis.local/schemas/syn_ground_truth/1.0",
+  "title": "AEGIS synthetic drone-video ground truth",
+  "description": "Ground truth exported from a Blender scene. Coordinates are local site metres, never GPS. Contains no detections, confidence scores or model outputs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "dataset_id", "mission_id", "scenario", "source_type", "annotation_policy",
+               "coordinate_system", "video", "camera", "bbox_convention", "visibility_method", "zones",
+               "areas", "objects", "tracks", "events", "security_checks", "expected_outcome", "provenance"],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Z][A-Z0-9_-]{1,39}$"},
+    "frame": {"type": "integer", "minimum": 1},
+    "time": {"type": "number", "minimum": 0},
+    "vec3": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+    "unit": {"type": "number", "minimum": 0, "maximum": 1},
+    "bbox": {"type": "array", "items": {"$ref": "#/$defs/unit"}, "minItems": 4, "maxItems": 4},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "region": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "kind", "restricted", "polygons_xy_m"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "name": {"type": "string"},
+        "kind": {"type": "string"},
+        "restricted": {"type": "boolean"},
+        "polygons_xy_m": {
+          "type": "array", "minItems": 1,
+          "items": {"type": "array", "minItems": 3,
+                    "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}}
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "dataset_id": {"$ref": "#/$defs/id"},
+    "mission_id": {"$ref": "#/$defs/id"},
+    "scenario": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "title", "description", "seed"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"}, "title": {"type": "string"},
+        "description": {"type": "string"}, "seed": {"type": "integer", "minimum": 0}
+      }
+    },
+    "source_type": {"const": "SYNTHETIC"},
+    "annotation_policy": {"type": "string", "minLength": 1},
+    "coordinate_system": {
+      "type": "object",
+      "required": ["name", "geographic", "units", "origin", "axes"],
+      "properties": {
+        "geographic": {"const": false},
+        "units": {"const": "metres"},
+        "axes": {"type": "object", "required": ["x", "y", "z"]}
+      }
+    },
+    "video": {
+      "type": "object", "additionalProperties": false,
+      "required": ["file", "frames_directory", "frame_filename_pattern", "width_px", "height_px", "fps",
+                   "frame_count", "first_frame", "last_frame", "duration_s", "timestamp_convention",
+                   "codec", "render_profile", "render"],
+      "properties": {
+        "file": {"type": "string"}, "frames_directory": {"type": "string"},
+        "frame_filename_pattern": {"type": "string"},
+        "width_px": {"type": "integer", "minimum": 2}, "height_px": {"type": "integer", "minimum": 2},
+        "fps": {"type": "integer", "minimum": 1}, "frame_count": {"type": "integer", "minimum": 1},
+        "first_frame": {"$ref": "#/$defs/frame"}, "last_frame": {"$ref": "#/$defs/frame"},
+        "duration_s": {"type": "number", "exclusiveMinimum": 0},
+        "timestamp_convention": {"type": "string"}, "codec": {"const": "H.264"},
+        "render_profile": {"type": "string"}, "render": {"type": "object"}
+      }
+    },
+    "camera": {
+      "type": "object", "additionalProperties": false,
+      "required": ["intrinsics", "shots", "pose_convention", "poses"],
+      "properties": {
+        "intrinsics": {
+          "type": "object",
+          "required": ["model", "lens_mm", "sensor_width_mm", "sensor_fit", "width_px", "height_px",
+                       "fx_px", "fy_px", "cx_px", "cy_px", "clip_start_m", "clip_end_m"]
+        },
+        "shots": {
+          "type": "array", "minItems": 1,
+          "items": {"type": "object", "required": ["id", "start_s", "end_s", "description"],
+                    "properties": {"id": {"$ref": "#/$defs/id"}}}
+        },
+        "pose_convention": {"type": "string"},
+        "poses": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["frame", "t_s", "position_m", "altitude_m", "rotation_quaternion_wxyz",
+                         "forward_unit", "shot_id"],
+            "properties": {
+              "frame": {"$ref": "#/$defs/frame"}, "t_s": {"$ref": "#/$defs/time"},
+              "position_m": {"$ref": "#/$defs/vec3"}, "altitude_m": {"type": "number"},
+              "rotation_quaternion_wxyz": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+              "forward_unit": {"$ref": "#/$defs/vec3"}, "shot_id": {"$ref": "#/$defs/id"}
+            }
+          }
+        }
+      }
+    },
+    "bbox_convention": {"type": "object", "required": ["format", "normalised", "origin"],
+                        "properties": {"format": {"const": "xyxy"}, "normalised": {"const": true}}},
+    "visibility_method": {"type": "object", "required": ["field", "definition", "method"]},
+    "zones": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/region"}},
+    "areas": {"type": "array", "items": {"$ref": "#/$defs/region"}},
+    "objects": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["object_id", "class", "subclass", "label", "model", "dimensions_m", "motion_type", "track_id"],
+        "properties": {
+          "object_id": {"$ref": "#/$defs/id"}, "class": {"enum": ["person", "vehicle"]},
+          "subclass": {"type": "string"}, "label": {"type": "string"}, "model": {"type": "string"},
+          "dimensions_m": {"$ref": "#/$defs/vec3"}, "motion_type": {"enum": ["static", "walk", "drive"]},
+          "track_id": {"$ref": "#/$defs/id"}
+        }
+      }
+    },
+    "tracks": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["track_id", "object_id", "frames"],
+        "properties": {
+          "track_id": {"$ref": "#/$defs/id"}, "object_id": {"$ref": "#/$defs/id"},
+          "frames": {
+            "type": "array", "minItems": 1,
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["frame", "t_s", "position_m", "heading_deg", "speed_mps", "zone_ids", "area_ids",
+                           "in_frame", "bbox", "bbox_truncated", "visible_fraction", "camera_distance_m"],
+              "properties": {
+                "frame": {"$ref": "#/$defs/frame"}, "t_s": {"$ref": "#/$defs/time"},
+                "position_m": {"$ref": "#/$defs/vec3"},
+                "heading_deg": {"type": "number", "minimum": 0, "exclusiveMaximum": 360},
+                "speed_mps": {"type": "number", "minimum": 0},
+                "zone_ids": {"type": "array", "items": {"$ref": "#/$defs/id"}, "uniqueItems": true},
+                "area_ids": {"type": "array", "items": {"$ref": "#/$defs/id"}, "uniqueItems": true},
+                "in_frame": {"type": "boolean"},
+                "bbox": {"oneOf": [{"$ref": "#/$defs/bbox"}, {"type": "null"}]},
+                "bbox_truncated": {"type": "boolean"},
+                "visible_fraction": {"oneOf": [{"$ref": "#/$defs/unit"}, {"type": "null"}]},
+                "camera_distance_m": {"oneOf": [{"type": "number", "minimum": 0}, {"type": "null"}]}
+              }
+            }
+          }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["event_id", "type", "object_ids", "zone_id", "area_id", "start_frame", "end_frame",
+                     "start_t_s", "end_t_s", "basis", "description"],
+        "properties": {
+          "event_id": {"type": "string", "pattern": "^EV-[0-9]{4,}$"},
+          "type": {"enum": ["ZONE_PRESENCE", "PERSON_WALKING", "PERSON_STATIONARY", "VEHICLE_MOVING",
+                            "VEHICLE_STATIONARY", "VEHICLE_PARKED", "VEHICLE_AT_LOADING_BAY",
+                            "SITE_ENTRY", "SITE_EXIT"]},
+          "object_ids": {"type": "array", "items": {"$ref": "#/$defs/id"}, "minItems": 1},
+          "zone_id": {"oneOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+          "area_id": {"oneOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+          "start_frame": {"$ref": "#/$defs/frame"}, "end_frame": {"$ref": "#/$defs/frame"},
+          "start_t_s": {"$ref": "#/$defs/time"}, "end_t_s": {"$ref": "#/$defs/time"},
+          "basis": {"const": "derived_from_tracks"}, "description": {"type": "string"}
+        }
+      }
+    },
+    "security_checks": {
+      "type": "array",
+      "items": {"type": "object", "required": ["rule", "description", "violations", "instances"],
+                "properties": {"violations": {"type": "integer", "minimum": 0}}}
+    },
+    "expected_outcome": {
+      "type": "object", "additionalProperties": false,
+      "required": ["incident_count", "security_violations", "false_positive_test",
+                   "measured_security_violations", "notes"],
+      "properties": {
+        "incident_count": {"type": "integer", "minimum": 0},
+        "security_violations": {"type": "integer", "minimum": 0},
+        "false_positive_test": {"type": "boolean"},
+        "measured_security_violations": {"type": "integer", "minimum": 0},
+        "notes": {"type": "string"}
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "required": ["generator", "script_version", "seed", "scenario_file", "scenario_sha256", "plan_sha256",
+                   "blender_version", "asset_manifest", "scripts_sha256"],
+      "properties": {
+        "seed": {"type": "integer", "minimum": 0},
+        "scenario_sha256": {"$ref": "#/$defs/sha256"},
+        "plan_sha256": {"$ref": "#/$defs/sha256"},
+        "scripts_sha256": {"$ref": "#/$defs/sha256"},
+        "blender_version": {"type": "string", "minLength": 1},
+        "asset_manifest": {"type": "object", "required": ["file", "sha256", "asset_ids"],
+                           "properties": {"sha256": {"$ref": "#/$defs/sha256"}}}
+      }
+    }
+  }
+}

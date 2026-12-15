@@ -1,9 +1,12 @@
-"""Incident center: incident list and filters, evidence, and the persisted human review workflow.
+"""Incident center (Simulation Lab · Session Incidents): the scripted session's incidents, their
+evidence and a review workflow held in this browser session only.
 
 Two statuses, kept apart on purpose:
 - automatic status (open/closed): set by the incident manager when a situation goes quiet;
 - review status (NEW → ACKNOWLEDGED → INVESTIGATING → RESOLVED / FALSE ALARM): set only
-  by an operator, written to the configured database together with an audit event.
+  by an operator, recorded with an audit event in the SIMULATION review store, which is
+  in memory for this session (``state.review_store``) and never the configured database.
+Stored mission incidents are in Incident Intelligence.
 """
 from __future__ import annotations
 
@@ -47,6 +50,9 @@ def render(ctx: DashboardContext) -> None:
     store = review_store()
     service = reviews()
     review_of = {i.id: service.review_of(incident_reference(i)) for i in ctx.incidents}
+    notice("<b>Simulation.</b> Incidents of the scripted session replay. Reviews recorded here are held in memory "
+           "for this browser session only: they are never written to the database and never change a stored "
+           "review. Stored mission incidents are in <b>Incident Intelligence</b>.", kind="sim", label="SIMULATED")
 
     with st.container(key="panel_inc_filters"):
         f1, f2, f3, f4, f5 = st.columns([1.2, 1.5, 1.4, 1.5, 1.4])

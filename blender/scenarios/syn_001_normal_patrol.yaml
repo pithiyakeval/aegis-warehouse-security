@@ -1,0 +1,208 @@
+# SYN-001 NORMAL_WAREHOUSE_PATROL
+#
+# A 30-second drone patrol over a warehouse site during normal daytime activity. Nothing in
+# this scenario is a security violation: it is a false-positive test. A correct analysis
+# pipeline should report no incidents.
+#
+# Coordinates are LOCAL site metres (x east, y north, z up). They are not geographic and are
+# not GPS. Rectangles are [x_min, y_min, x_max, y_max].
+
+format: aegis-synth-scenario/1
+dataset_id: SYN-001
+# The text-only synthetic fleet already uses AEGIS-SYN-001 in production, so this video
+# scenario uses a distinct mission id. Nothing is inserted into any database.
+mission_id: AEGIS-SYNV-001
+scenario_id: NORMAL_WAREHOUSE_PATROL
+title: Normal warehouse patrol (SYN-001)
+description: >
+  Overcast daylight. A delivery van is docked at loading bay 1 while one worker walks between
+  the van and the bay door and a second worker inspects the loading apron. A passenger car
+  enters through the main gate, follows the perimeter road and parks in parking space P-04.
+  No person or vehicle enters restricted storage (ZONE-D). The drone flies one continuous
+  shot: wide establishing view, approach, pass over the loading area, observe the workers and
+  vehicles, follow the perimeter road, pull back to a wide view.
+seed: 1001
+duration_s: 30.0
+frame_start: 1
+
+coordinate_system:
+  name: AEGIS_SITE_LOCAL_ENU
+  geographic: false
+  units: metres
+  origin: Site datum at ground level, 5 m south of the warehouse footprint centre
+  axes: {x: east, y: north, z: up}
+  heading_convention: degrees counter-clockwise from +x (east), in [0, 360)
+  note: Local scene coordinates only. No latitude, longitude or GPS is implied.
+
+render_profiles:
+  full:    {width: 1920, height: 1080, fps: 30, eevee_samples: 32, x264_crf: 18, x264_preset: slow}
+  preview: {width: 960,  height: 540,  fps: 15, eevee_samples: 12, x264_crf: 23, x264_preset: medium}
+
+color_management:
+  view_transform: AgX
+  look: AgX - Base Contrast
+  exposure: 0.0
+
+site:
+  ground_size_m: 4000.0          # large enough that its edge never shows below the horizon
+  warehouse: {rect: [-30.0, -12.5, 30.0, 22.5], height_m: 10.0}
+  loading_bays:                 # doors on the south facade (y = -12.5)
+    - {id: BAY-1, x: -12.0}
+    - {id: BAY-2, x: 0.0}
+    - {id: BAY-3, x: 12.0}
+  bay_door: {width_m: 4.0, height_m: 4.5}
+  fence: {rect: [-52.0, -42.0, 52.0, 38.0], height_m: 2.4, post_spacing_m: 3.0}
+  main_gate: {x_min: -5.0, x_max: 5.0}          # opening in the south fence line
+  perimeter_road: {outer: [-48.0, -38.0, 48.0, 34.0], inner: [-41.0, -31.0, 41.0, 27.0]}
+  gate_throat: [-5.0, -42.0, 5.0, -38.0]
+  access_road: [-4.0, -130.0, 4.0, -42.0]        # public road outside the gate
+  loading_apron: [-24.0, -31.0, 24.0, -12.5]
+  parking: {x_min: 25.0, y_min: -31.0, space_width_m: 2.6, space_depth_m: 5.5, count: 6}
+  restricted_yard: [32.5, 0.0, 40.0, 24.0]
+
+zones:
+  - id: ZONE-A
+    name: Warehouse
+    kind: building
+    restricted: false
+    rects: [[-30.0, -12.5, 30.0, 22.5]]
+  - id: ZONE-B
+    name: Loading area
+    kind: loading_area
+    restricted: false
+    rects: [[-24.0, -31.0, 24.0, -12.5]]
+  - id: ZONE-C
+    name: Parking and perimeter road
+    kind: road_and_parking
+    restricted: false
+    rects:
+      - [-48.0, -38.0, 48.0, -31.0]    # south road
+      - [-48.0, 27.0, 48.0, 34.0]      # north road
+      - [-48.0, -31.0, -41.0, 27.0]    # west road
+      - [41.0, -31.0, 48.0, 27.0]      # east road
+      - [-5.0, -42.0, 5.0, -38.0]      # gate throat
+      - [25.0, -31.0, 40.6, -25.5]     # parking row
+  - id: ZONE-D
+    name: Restricted storage
+    kind: restricted_storage
+    restricted: true
+    rects: [[32.5, 0.0, 40.0, 24.0]]
+
+areas:
+  - {id: SITE, name: Site inside the perimeter fence, kind: site_boundary, rects: [[-52.0, -42.0, 52.0, 38.0]]}
+  - {id: BAY-1-STAND, name: Loading bay 1 vehicle stand, kind: loading_bay_stand, rects: [[-14.0, -21.0, -10.0, -12.5]]}
+  - {id: BAY-2-STAND, name: Loading bay 2 vehicle stand, kind: loading_bay_stand, rects: [[-2.0, -21.0, 2.0, -12.5]]}
+  - {id: BAY-3-STAND, name: Loading bay 3 vehicle stand, kind: loading_bay_stand, rects: [[10.0, -21.0, 14.0, -12.5]]}
+  - {id: P-01, name: Parking space 1, kind: parking_space, rects: [[25.0, -31.0, 27.6, -25.5]]}
+  - {id: P-02, name: Parking space 2, kind: parking_space, rects: [[27.6, -31.0, 30.2, -25.5]]}
+  - {id: P-03, name: Parking space 3, kind: parking_space, rects: [[30.2, -31.0, 32.8, -25.5]]}
+  - {id: P-04, name: Parking space 4, kind: parking_space, rects: [[32.8, -31.0, 35.4, -25.5]]}
+  - {id: P-05, name: Parking space 5, kind: parking_space, rects: [[35.4, -31.0, 38.0, -25.5]]}
+  - {id: P-06, name: Parking space 6, kind: parking_space, rects: [[38.0, -31.0, 40.6, -25.5]]}
+
+camera:
+  lens_mm: 24.0
+  sensor_width_mm: 36.0
+  clip_start_m: 0.5
+  clip_end_m: 3000.0
+  min_altitude_m: 15.0
+  # The flight eases in from a hover at t=0; at t=30 the drone is still drifting back
+  # (0.6 x the last segment's mean speed) instead of braking hard to a stop.
+  end_velocity_scale: 0.6
+  shots:
+    - {id: S1_ESTABLISHING, start_s: 0.0,  end_s: 5.0,  description: Wide establishing view of the site}
+    - {id: S2_APPROACH,     start_s: 5.0,  end_s: 10.0, description: Approach the warehouse}
+    - {id: S3_LOADING_PASS, start_s: 10.0, end_s: 15.0, description: Pass over the loading area}
+    - {id: S4_OBSERVE,      start_s: 15.0, end_s: 20.0, description: Observe workers and vehicles}
+    - {id: S5_PERIMETER,    start_s: 20.0, end_s: 25.0, description: Follow the perimeter road}
+    - {id: S6_PULLBACK,     start_s: 25.0, end_s: 30.0, description: Pull back to a wide view}
+  # Drone position and look-at target keys. Between keys the path is a C1 cubic spline:
+  # one continuous shot, no cuts.
+  keys:
+    - {t: 0.0,  position: [-95.0, -115.0, 72.0], target: [0.0, -2.0, 0.0]}
+    - {t: 5.0,  position: [-62.0, -84.0, 50.0],  target: [-2.0, -10.0, 0.0]}
+    - {t: 10.0, position: [-26.0, -50.0, 30.0],  target: [-4.0, -16.0, 0.0]}
+    - {t: 15.0, position: [2.0, -34.0, 24.0],    target: [6.0, -16.0, 0.0]}
+    - {t: 20.0, position: [22.0, -58.0, 30.0],   target: [16.0, -22.0, 0.0]}
+    - {t: 25.0, position: [58.0, -28.0, 28.0],   target: [44.0, 10.0, 0.0]}
+    - {t: 30.0, position: [86.0, -64.0, 66.0],  target: [4.0, 2.0, 0.0]}
+
+actors:
+  - id: W-01
+    class: person
+    subclass: worker
+    label: Worker in orange hi-vis vest, moving between the van and bay 1
+    model: worker_hivis_orange
+    dimensions_m: [0.35, 0.55, 1.78]
+    motion:
+      type: walk
+      start: [-9.0, -19.5]
+      speed_mps: 1.25
+      dwell_jitter_s: 0.4
+      legs:
+        - {to: [-9.0, -14.2], dwell_s: 2.0}
+        - {to: [-6.4, -13.8], dwell_s: 1.5}
+        - {to: [-9.0, -19.5], dwell_s: 2.5}
+  - id: W-02
+    class: person
+    subclass: worker
+    label: Worker in yellow hi-vis vest, inspecting the loading apron
+    model: worker_hivis_yellow
+    dimensions_m: [0.35, 0.55, 1.74]
+    motion:
+      type: walk
+      start: [6.0, -20.0]
+      speed_mps: 1.15
+      dwell_jitter_s: 0.5
+      legs:
+        - {to: [14.0, -15.0], dwell_s: 3.0}
+        - {to: [18.0, -24.0], dwell_s: 2.0}
+        - {to: [6.0, -20.0], dwell_s: 2.0}
+  - id: V-01
+    class: vehicle
+    subclass: delivery_van
+    label: White delivery van, docked (rear to door) at loading bay 1
+    model: delivery_van
+    dimensions_m: [6.0, 2.1, 2.6]
+    motion: {type: static, position: [-12.0, -16.0], heading_deg: 270.0}
+  - id: V-02
+    class: vehicle
+    subclass: passenger_car
+    label: Blue passenger car that enters through the main gate and parks in P-04
+    model: passenger_car
+    dimensions_m: [4.5, 1.8, 1.45]
+    motion:
+      type: drive
+      start_s: 1.0
+      v_max_mps: 6.0
+      accel_mps2: 1.6
+      waypoints:
+        - [1.8, -72.0]
+        - [1.8, -50.0]
+        - [1.8, -40.0]
+        - [4.5, -35.4]
+        - [12.0, -34.6]
+        - [26.0, -34.6]
+        - [31.5, -33.6]
+        - [34.1, -30.8]
+        - [34.1, -28.3]
+
+scenery:
+  trees:
+    count: 46
+    ring_min_m: 70.0
+    ring_max_m: 150.0
+    height_min_m: 6.0
+    height_max_m: 12.0
+    keep_clear_rects:
+      - [-9.0, -170.0, 9.0, -40.0]     # access road corridor
+
+moving_speed_mps: 0.15
+
+expected_outcome:
+  incident_count: 0
+  security_violations: 0
+  false_positive_test: true
+  notes: >
+    Normal activity only. Workers stay in the loading area, vehicles stay on the access road,
+    perimeter road, loading apron and parking; nobody enters restricted storage (ZONE-D).

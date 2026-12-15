@@ -11,12 +11,18 @@ surface (``write()``, ``query()``, ``scalar()``, ``now_iso()``, ``is_available()
   (``IntegrityError`` for constraint failures, ``OperationalError`` otherwise), and
   ``write()``/``query()``/``scalar()`` report ``OperationalError`` as
   ``DatabaseUnavailableError``, exactly like ``SQLiteDatabase``.
+- That error is a ``TursoUnavailableError``: the public message is unchanged, and it
+  also says at which stage it failed, whether the failed operation is known to have
+  stored nothing or its outcome is unknown (a commit without a confirmation), and a
+  diagnostic (error class, code, message) with URLs, hosts, tokens and the failing
+  statement's parameter values removed. The same diagnostic is logged.
 
 Remote behaviour this adapter has to handle (Turso docs and the driver source):
 
 - Every HTTP stream is a separate server connection, and Turso expires streams
   after about 10 seconds idle. ``PRAGMA foreign_keys`` is per connection, so it is
-  switched on and then VERIFIED inside every write transaction, never assumed.
+  switched on and then VERIFIED inside every write transaction, never assumed. Opening
+  the database only reads, so it works with a read-only token.
 - An expired stream fails the next request once; the driver then starts a new
   stream. Reads and the start of a write are retried ONCE for that reason. A
   statement inside a transaction is never retried, and a statement never runs if
@@ -38,6 +44,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import re
 import sqlite3
 import threading
 import types
@@ -119,8 +126,97 @@ def _bound_request_time(session_module: Any) -> None:
         session_module.urllib = _UrllibWithTimeout(HTTP_TIMEOUT_S)
 
 
+# ---------------------------------------------------------------- secret-safe diagnostics
+STAGE_OPEN = "open"                      # opening the database (schema check, or provisioning)
+STAGE_READ = "read"                      # query() / scalar()
+STAGE_BEGIN = "begin"                    # starting a write transaction (foreign keys on, BEGIN, verify)
+STAGE_STATEMENT = "statement"            # a statement inside a write transaction
+STAGE_COMMIT = "commit"                  # COMMIT
+NOT_WRITTEN = "not_written"              # confirmed: the failed operation stored nothing
+OUTCOME_UNKNOWN = "unknown"              # the server may or may not have stored it
+
+_DIAGNOSTIC_LIMIT = 240
+_MIN_SCRUBBED_LENGTH = 3                 # shorter parameter values cannot carry a secret worth hiding
+_URL = re.compile(r"\b(?:https?|wss?|libsql|turso)://[^\s'\"<>]+", re.IGNORECASE)
+_TURSO_HOST = re.compile(r"\b[\w.-]+\.turso\.(?:io|tech)\b", re.IGNORECASE)
+_SCHEME_CREDENTIAL = re.compile(r"\b(Bearer|Basic)\s+\S+", re.IGNORECASE)
+_ASSIGNED_CREDENTIAL = re.compile(r"\b(auth_?token|token|password|api_?key|secret)(\s*[:=]\s*)\S+",
+                                  re.IGNORECASE)
+_JWT = re.compile(r"\beyJ[\w-]*\.[\w-]+(?:\.[\w-]*)?")
+_OPAQUE = re.compile(r"[\w+/=-]{40,}")   # batons, keys and other long opaque strings
+_QUOTED = re.compile(r"'(?:[^']|'')*'")  # SQL string literals
+
+
+class TursoUnavailableError(DatabaseUnavailableError):
+    """``DatabaseUnavailableError`` (same public message) with secret-safe detail for operators.
+
+    ``stage``: where it failed (``STAGE_*``). ``outcome``: ``NOT_WRITTEN`` when the failed
+    operation is known to have stored nothing, ``OUTCOME_UNKNOWN`` when the server may have
+    committed it (only a fresh read can tell). ``retried``: the request had already been retried
+    once. ``diagnostic``: error class, code and message, with URLs, hosts, credentials and the
+    failing statement's parameter values removed.
+    """
+
+    def __init__(self, message: str, *, stage: str, outcome: str, retried: bool, diagnostic: str) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.outcome = outcome
+        self.retried = retried
+        self.diagnostic = diagnostic
+
+
+def _with_code(error: sqlite3.Error, code: object) -> sqlite3.Error:
+    """Keep the server's result code (``SQLITE_*``) on the translated error, for diagnostics."""
+    if isinstance(code, str) and code:
+        error.turso_code = code  # type: ignore[attr-defined]
+    return error
+
+
+def _parameter_values(params: object) -> frozenset[str]:
+    """Every scalar parameter value of a statement (or of a batch of them), as text."""
+    found: set[str] = set()
+    pending: list[object] = [params]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, bool) or item is None:
+            continue
+        if isinstance(item, str | int | float):
+            text = str(item)
+            if len(text) >= _MIN_SCRUBBED_LENGTH:
+                found.add(text)
+        elif isinstance(item, Mapping):
+            pending.extend(item.values())
+        elif isinstance(item, list | tuple):
+            pending.extend(item)
+    return frozenset(found)
+
+
+def describe_error(exc: BaseException, host: str = "", values: Iterable[str] = ()) -> str:
+    """``Class[CODE]: message`` with parameter values, URLs, hosts, credentials, tokens, long opaque
+    strings and SQL string literals removed, whitespace collapsed and the length capped."""
+    text = str(exc)
+    for value in sorted(set(values), key=len, reverse=True):
+        text = text.replace(value, "<value>")
+    text = _URL.sub("<url>", text)
+    if host:
+        text = re.sub(re.escape(host), "<host>", text, flags=re.IGNORECASE)
+    text = _TURSO_HOST.sub("<host>", text)
+    text = _SCHEME_CREDENTIAL.sub(r"\1 <redacted>", text)
+    text = _ASSIGNED_CREDENTIAL.sub(r"\1\2<redacted>", text)
+    text = _JWT.sub("<token>", text)
+    text = _OPAQUE.sub("<redacted>", text)
+    text = _QUOTED.sub("'...'", text)
+    text = " ".join(text.split()) or "no message"
+    if len(text) > _DIAGNOSTIC_LIMIT:
+        text = text[:_DIAGNOSTIC_LIMIT - 3] + "..."
+    code = getattr(exc, "turso_code", None)
+    return f"{type(exc).__name__}{f'[{code}]' if isinstance(code, str) else ''}: {text}"
+
+
 def _translate(exc: BaseException, driver: Any) -> BaseException:
-    """Driver (DB-API) error -> the sqlite3 error type the repositories catch."""
+    """Driver (DB-API) error -> the sqlite3 error type the repositories catch. The driver drops the
+    server's result code when it re-raises; it is still on the original error (``__context__``)."""
+    code = getattr(exc, "code", None) or getattr(exc.__context__, "code", None)
     for source, target in ((driver.IntegrityError, sqlite3.IntegrityError),
                            (driver.ProgrammingError, sqlite3.ProgrammingError),
                            (driver.InterfaceError, sqlite3.InterfaceError),
@@ -131,7 +227,7 @@ def _translate(exc: BaseException, driver: Any) -> BaseException:
                            (driver.DatabaseError, sqlite3.DatabaseError),
                            (driver.Error, sqlite3.Error)):
         if isinstance(exc, source):
-            return target(str(exc))
+            return _with_code(target(str(exc)), code)
     return exc
 
 
@@ -143,7 +239,8 @@ def _classify(message: str, code: str | None) -> sqlite3.Error:
     else:
         lower = message.lower()
         constraint = "constraint" in lower or "unique" in lower or "primary key" in lower
-    return sqlite3.IntegrityError(message) if constraint else sqlite3.OperationalError(message)
+    error = sqlite3.IntegrityError(message) if constraint else sqlite3.OperationalError(message)
+    return _with_code(error, code)
 
 
 def _raise_step_error(error: Any) -> None:
@@ -191,6 +288,8 @@ class _Connection:
         self._driver = driver
         self.in_write = False
         self.closed = False
+        # Parameter values of the statement that failed last: removed from diagnostics, never shown.
+        self.failed_values: frozenset[str] = frozenset()
         self._pipeline: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = getattr(
             getattr(native, "_session", None), "execute_pipeline", None)
         self._protocol = importlib.import_module("turso_serverless.protocol") if self._pipeline else None
@@ -232,7 +331,12 @@ class _Connection:
         try:
             return fn(*args)
         except self._driver.Error as exc:
+            self.failed_values = _parameter_values(args[1:])      # args[0] is the SQL text
             raise _translate(exc, self._driver) from exc
+
+    def take_failed_values(self) -> frozenset[str]:
+        values, self.failed_values = self.failed_values, frozenset()
+        return values
 
     def execute(self, sql: str, args: Params = ()) -> Any:
         if _normalised(sql) == "pragma user_version":
@@ -244,15 +348,19 @@ class _Connection:
     def executemany(self, sql: str, seq_of_args: Iterable[Params]) -> Any:
         """Like sqlite3: rows in order, stopping at the first failure (each step runs only if the
         previous one succeeded), with the first error raised."""
-        if self._pipeline is None:
-            return self._call(self._native.executemany, sql, seq_of_args)
         rows, total = list(seq_of_args), 0
+        if self._pipeline is None:
+            return self._call(self._native.executemany, sql, rows)
         for start in range(0, len(rows), _BATCH_STEPS):
             chunk = rows[start:start + _BATCH_STEPS]
             steps = [self._step(sql, args, None if i == 0 else i - 1) for i, args in enumerate(chunk)]
-            batch = self._send([{"type": "batch", "batch": {"steps": steps}}])[0]["response"]["result"]
-            for error in batch.get("step_errors") or ():
-                _raise_step_error(error)
+            try:
+                batch = self._send([{"type": "batch", "batch": {"steps": steps}}])[0]["response"]["result"]
+                for error in batch.get("step_errors") or ():
+                    _raise_step_error(error)
+            except sqlite3.Error:
+                self.failed_values = _parameter_values(chunk)
+                raise
             done = batch.get("step_results") or ()
             total += sum(int((r or {}).get("affected_row_count") or 0) for r in done)
         return _Rows([], rowcount=total)
@@ -363,14 +471,19 @@ class TursoDatabase:
         # Rows by name and index; the driver returns plain tuples without a row factory.
         native.row_factory = lambda _cursor, row: row
         self._connection = _Connection(native, self._driver)
+        self._retried_last = False             # did the last _retry_once() need its second attempt?
+        self._provisioning_sent = False        # a provisioning request left this process (outcome unknown)
         try:
             with self._lock:
                 self._retry_once(self._open_schema)
         except sqlite3.OperationalError as exc:
+            # Provisioning is one atomic request; if one was sent and the open still failed, only the
+            # next open can tell whether it committed. Otherwise opening only read.
+            error = self._unavailable(STAGE_OPEN, exc, retried=self._retried_last,
+                                      outcome=OUTCOME_UNKNOWN if self._provisioning_sent else NOT_WRITTEN,
+                                      level=logging.ERROR, event="turso database could not be opened")
             self._connection.close()
-            log.error("turso database could not be opened", extra={"error_type": type(exc).__name__,
-                                                                   "reason": str(exc)})
-            raise DatabaseUnavailableError(_UNAVAILABLE) from exc
+            raise error from exc
         except BaseException:
             self._connection.close()
             raise
@@ -404,7 +517,11 @@ class TursoDatabase:
                 "backup that protects SQLite upgrades cannot be made here. Back up (or branch) the "
                 "database and plan the migration first; the database was not modified.")
         self._verify_schema(schema)
-        self._verify_foreign_keys()
+        # Foreign-key enforcement is deliberately NOT set or checked here. Opening only reads, so a
+        # read-only token can open the database (Turso refuses ``PRAGMA foreign_keys = ON`` for one).
+        # The setting is per stream and starts OFF, so a check now would prove nothing about the
+        # stream a later write uses: ``_begin`` enables it and verifies it inside every write
+        # transaction, and refuses the write if enforcement is not active.
 
     def _provision_empty(self, schema: list[tuple[str, str, str]]) -> None:
         c = self._connection
@@ -417,6 +534,7 @@ class TursoDatabase:
                 "The Turso database is not empty but has no AEGIS schema version "
                 f"(found: {shown}). Refusing to modify an unrecognised database.")
         log.info("provisioning empty turso database", extra={"schema_version": LATEST_VERSION})
+        self._provisioning_sent = True
         try:
             c.executescript(provisioning_script(schema))
         except BaseException:
@@ -437,21 +555,29 @@ class TursoDatabase:
             log.warning("turso schema definitions differ from the migrated SQLite schema; run "
                         "scripts/check_turso.py", extra={"objects": list(diff.different)})
 
-    def _verify_foreign_keys(self) -> None:
-        c = self._connection
-        c.execute("PRAGMA foreign_keys = ON")
-        if c.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
-            raise DatabaseSchemaError("Turso did not enable foreign-key enforcement; refusing to use it.")
+    # ---------------------------------------------------------- failures
+    def _unavailable(self, stage: str, exc: BaseException, *, outcome: str = NOT_WRITTEN,
+                     retried: bool = False, message: str = _UNAVAILABLE, level: int = logging.WARNING,
+                     event: str = "turso database request failed") -> TursoUnavailableError:
+        """The public error for a failed request, with its secret-safe diagnostic (also logged)."""
+        diagnostic = describe_error(exc, self._host, self._connection.take_failed_values())
+        log.log(level, event, extra={"stage": stage, "outcome": outcome, "retried": retried,
+                                     "diagnostic": diagnostic})
+        return TursoUnavailableError(message, stage=stage, outcome=outcome, retried=retried,
+                                     diagnostic=diagnostic)
 
     # ---------------------------------------------------------- transactions
     def _retry_once(self, operation: Callable[[], T]) -> T:
         """Run, and once more if it failed as unavailable (an expired stream fails one request)."""
+        self._retried_last = False
         try:
             return operation()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
             if self._connection.in_write or self._connection.in_transaction:
                 raise
-            log.info("turso request failed; retrying once on a new stream")
+            log.info("turso request failed; retrying once on a new stream",
+                     extra={"diagnostic": describe_error(exc, self._host, self._connection.failed_values)})
+            self._retried_last = True
             return operation()
 
     def _begin(self) -> None:
@@ -464,20 +590,26 @@ class TursoDatabase:
 
     @contextmanager
     def write(self) -> Iterator[_Connection]:
-        """One atomic transaction. Everything inside commits together or not at all."""
+        """One atomic transaction. Everything inside commits together or not at all.
+
+        A failure is a ``TursoUnavailableError``. Before COMMIT, nothing of the transaction is
+        stored (``NOT_WRITTEN``): an open transaction is rolled back, and a lost one was rolled
+        back by the server with its stream. A COMMIT the server refused while the transaction was
+        still open is ``NOT_WRITTEN`` too; a COMMIT without an answer is ``OUTCOME_UNKNOWN``.
+        """
         c = self._connection
         with self._lock:
             try:
                 self._retry_once(self._begin)
             except sqlite3.OperationalError as exc:
-                raise DatabaseUnavailableError(_UNAVAILABLE) from exc
+                raise self._unavailable(STAGE_BEGIN, exc, retried=self._retried_last) from exc
             c.in_write = True
             try:
                 try:
                     yield c
                 except sqlite3.OperationalError as exc:
                     c.rollback_if_open()
-                    raise DatabaseUnavailableError(_UNAVAILABLE) from exc
+                    raise self._unavailable(STAGE_STATEMENT, exc) from exc
                 except BaseException:
                     c.rollback_if_open()
                     raise
@@ -486,9 +618,10 @@ class TursoDatabase:
                 except sqlite3.OperationalError as exc:
                     if c.in_transaction:          # refused by the server: nothing was committed
                         c.rollback_if_open()
-                        raise DatabaseUnavailableError(_UNAVAILABLE) from exc
-                    log.warning("turso commit outcome unknown")
-                    raise DatabaseUnavailableError(_COMMIT_UNKNOWN) from exc
+                        raise self._unavailable(STAGE_COMMIT, exc) from exc
+                    raise self._unavailable(STAGE_COMMIT, exc, outcome=OUTCOME_UNKNOWN,
+                                            message=_COMMIT_UNKNOWN,
+                                            event="turso commit outcome unknown") from exc
                 except BaseException:
                     c.rollback_if_open()
                     raise
@@ -501,14 +634,14 @@ class TursoDatabase:
             try:
                 return self._retry_once(lambda: list(self._connection.execute(sql, args).fetchall()))
             except sqlite3.OperationalError as exc:
-                raise DatabaseUnavailableError(_UNAVAILABLE) from exc
+                raise self._unavailable(STAGE_READ, exc, retried=self._retried_last) from exc
 
     def scalar(self, sql: str, args: Params = ()) -> Any:
         with self._lock:
             try:
                 row = self._retry_once(lambda: self._connection.execute(sql, args).fetchone())
             except sqlite3.OperationalError as exc:
-                raise DatabaseUnavailableError(_UNAVAILABLE) from exc
+                raise self._unavailable(STAGE_READ, exc, retried=self._retried_last) from exc
         return None if row is None else row[0]
 
     def is_available(self) -> bool:

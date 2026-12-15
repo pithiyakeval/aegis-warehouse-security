@@ -16,6 +16,7 @@ from aegis.interfaces.dashboard.workspaces import (
     command_center,
     event_explorer,
     incident_center,
+    incident_intelligence,
     live_operations,
     overview,
     system_settings,
@@ -25,15 +26,16 @@ from aegis.interfaces.dashboard.workspaces import (
 
 RENDERERS: dict[str, Callable[[DashboardContext], None]] = {
     "Overview": overview.render,
+    "Video intelligence": video_intelligence.render,
+    "Incident intelligence": incident_intelligence.render,
+    "AI analyst": ai_analyst.render,
+    "System settings": system_settings.render,
+    "AI agents": ai_agents.render,
     "Command center": command_center.render,
     "Live operations": live_operations.render,
     "Warehouse map": warehouse_map.render,
     "Incident center": incident_center.render,
     "Event explorer": event_explorer.render,
-    "Video intelligence": video_intelligence.render,
-    "AI analyst": ai_analyst.render,
     "AI copilot": ai_copilot.render,
-    "AI agents": ai_agents.render,
     "Analytics": analytics.render,
-    "System settings": system_settings.render,
 }
