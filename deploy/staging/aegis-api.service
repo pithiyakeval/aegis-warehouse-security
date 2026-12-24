@@ -1,0 +1,28 @@
+[Unit]
+Description=AEGIS staging api
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/srv/aegis/state
+AssertPathIsMountPoint=/srv/aegis/state
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=aegis
+WorkingDirectory=/srv/aegis/current
+LoadCredential=config:/etc/aegis/current/api.json
+ExecStart=/srv/aegis/current/.venv/bin/python -I -m aegis.interfaces.api.staging api
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=135
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+LimitCORE=0
+ReadWritePaths=/srv/aegis/state/journal /srv/aegis/state/evidence
+
+[Install]
+WantedBy=multi-user.target

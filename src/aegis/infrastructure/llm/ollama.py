@@ -4,9 +4,11 @@ Standard library HTTP only (``urllib``): no SDK, no new dependency. Works with a
 Ollama (default ``http://localhost:11434``) or any remotely reachable Ollama-compatible
 endpoint; an optional bearer token is sent for the latter and never logged.
 
-Failures are explicit: ``LLMUnavailableError`` (unreachable, timeout, model missing,
-HTTP error) or ``LLMResponseError`` (a reply that is not valid Ollama JSON). Nothing is
-ever fabricated in their place.
+Failures are explicit. Temporary (``LLMTemporarilyUnavailableError``): the endpoint is not
+reachable or is overloaded (HTTP 502/503/504), or the model did not answer in time
+(``LLMTimeoutError``). Permanent (``LLMUnavailableError``): the model is missing, the key is
+refused, or another HTTP error. ``LLMResponseError``: a reply that is not valid Ollama JSON.
+Nothing is ever fabricated in their place.
 """
 
 from __future__ import annotations
@@ -20,7 +22,13 @@ import urllib.request
 from collections.abc import Sequence
 from typing import Any
 
-from aegis.core.exceptions import LLMResponseError, LLMUnavailableError
+from aegis.core.exceptions import (
+    LLMResponseError,
+    LLMTemporarilyUnavailableError,
+    LLMTimeoutError,
+    LLMUnavailableError,
+)
+from aegis.core.investigation_budget import output_limit, provider_timeout
 from aegis.domain.llm import ChatMessage, ChatReply, ModelStatus, ToolCall
 
 log = logging.getLogger(__name__)
@@ -62,14 +70,17 @@ class OllamaChatModel:
     # ------------------------------------------------------------------ HTTP
     def _request(self, path: str, body: dict[str, Any] | None, timeout: float) -> dict[str, Any]:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         request = urllib.request.Request(
             f"{self._base}{path}", data=data, headers=headers, method="POST" if body is not None else "GET"
         )
+        if self._api_key:
+            request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
+        timeout = provider_timeout(timeout)
+        phase = "provider_transport"
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
+                phase = "provider_response"
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             detail = _error_detail(exc)
@@ -83,25 +94,25 @@ class OllamaChatModel:
                     f"The LLM endpoint {self._base} refused the request (HTTP {exc.code}): "
                     "check AEGIS_OLLAMA_API_KEY."
                 ) from None
+            if exc.code in (502, 503, 504):  # overloaded or restarting: the same request may work later
+                raise LLMTemporarilyUnavailableError(
+                    f"The LLM endpoint {self._base} is temporarily unavailable (HTTP {exc.code}): {detail}"
+                ) from None
             raise LLMUnavailableError(
                 f"The LLM endpoint {self._base} returned HTTP {exc.code}: {detail}"
             ) from None
         except TimeoutError:
-            raise LLMUnavailableError(
-                f"The model '{self._model}' did not answer within {timeout:.0f} s "
-                "(AEGIS_LLM_TIMEOUT_SECONDS)."
-            ) from None
+            raise self._timed_out(timeout, phase) from None
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, TimeoutError | socket.timeout):
-                raise LLMUnavailableError(
-                    f"The model '{self._model}' did not answer within {timeout:.0f} s "
-                    "(AEGIS_LLM_TIMEOUT_SECONDS)."
-                ) from None
-            raise LLMUnavailableError(
+                raise self._timed_out(timeout, "provider_connection") from None
+            raise LLMTemporarilyUnavailableError(
                 f"The LLM endpoint {self._base} is not reachable ({exc.reason}). Is Ollama running?"
             ) from None
         except OSError as exc:
-            raise LLMUnavailableError(f"The LLM endpoint {self._base} is not reachable ({exc}).") from None
+            raise LLMTemporarilyUnavailableError(
+                f"The LLM endpoint {self._base} is not reachable ({exc})."
+            ) from None
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError:
@@ -111,6 +122,12 @@ class OllamaChatModel:
         if not isinstance(parsed, dict):
             raise LLMResponseError("The LLM endpoint returned JSON that is not an object.")
         return parsed
+
+    def _timed_out(self, timeout: float, phase: str) -> LLMTimeoutError:
+        return LLMTimeoutError(
+            f"The model '{self._model}' did not answer within {timeout:.0f} s (AEGIS_LLM_TIMEOUT_SECONDS).",
+            phase=phase,
+        )
 
     # ------------------------------------------------------------------ chat
     def chat(
@@ -127,7 +144,9 @@ class OllamaChatModel:
             "keep_alive": KEEP_ALIVE,
             "options": {
                 "temperature": self._temperature,
-                "num_predict": min(max_tokens, self._max_tokens) if max_tokens else self._max_tokens,
+                "num_predict": output_limit(
+                    min(max_tokens, self._max_tokens) if max_tokens else self._max_tokens
+                ),
                 "num_ctx": self._context,
             },
         }

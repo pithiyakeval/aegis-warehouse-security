@@ -27,6 +27,7 @@ from dataclasses import replace
 from typing import Any, cast
 
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 
 from aegis.application.analyst import InvestigationAgent
 from aegis.application.analyst.llm import ChatModel
@@ -72,9 +73,12 @@ def settings() -> Settings:
             for key, value in st.secrets.items():
                 if isinstance(value, (str, int, float, bool)):
                     config.setdefault(key, str(value))
+        except StreamlitSecretNotFoundError as exc:
+            # Older Streamlit releases have no error_id for missing files.
+            if getattr(exc, "error_id", None) not in (None, "no-secrets-found"):
+                raise RuntimeError("Unable to load dashboard secrets.") from None
         except Exception:
-            # No secrets file is normal during local development and tests.
-            pass
+            raise RuntimeError("Unable to load dashboard secrets.") from None
         ss.settings = Settings.from_env(config)
     return cast(Settings, ss.settings)
 

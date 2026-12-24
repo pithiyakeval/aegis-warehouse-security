@@ -124,6 +124,43 @@
               }
             }
           ]
+        },
+        {
+          "name": "System status (read key)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/system/status",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "system",
+                "status"
+              ]
+            },
+            "description": "Configuration and component status for System Operations: versions, database backend and schema, authentication mode and limits, the caller's role, the analyst's provider chain (configured, never probed) and components (probed or declared). Contains no key, token, URL, path or host. 401 without a key."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"configuration only, never a probe\", function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.analyst.probed).to.eql(false);",
+                  "    pm.expect([\"available\", \"unavailable\"]).to.include(body.database.status);",
+                  "    for (const c of body.components) { pm.expect([true, false]).to.include(c.probed); }",
+                  "});"
+                ]
+              }
+            }
+          ]
         }
       ]
     },
@@ -1074,6 +1111,52 @@
           ]
         },
         {
+          "name": "List incidents of every mission",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/incidents?page=1&page_size=100",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "incidents"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "100"
+                }
+              ]
+            },
+            "description": "Every stored mission's incidents in one batched read, missions most recent first. Filters: min_level, auto_status, review_status."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"fleet incidents listed\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.items.length <= r.pagination.page_size).to.eql(true);",
+                  "    pm.expect(r.missions_read <= r.mission_total).to.eql(true);",
+                  "    pm.expect(typeof r.missions_truncated).to.eql(\"boolean\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Open incidents at HIGH or above",
           "request": {
             "method": "GET",
@@ -1325,6 +1408,107 @@
                   "    const r = pm.response.json();",
                   "    pm.expect(r.frame.frame_id).to.eql(pm.collectionVariables.get(\"evidence_frame_id\"));",
                   "    pm.expect(r.refs).to.include(pm.collectionVariables.get(\"hit_id\"));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List stored evidence",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/evidence?page=1&page_size=50",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "evidence"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "50"
+                }
+              ]
+            },
+            "description": "The evidence registry: every stored, citable record (missions, frames, telemetry, detections, rule hits, incidents, notifications, review actions), most recent site-local time first. Filters: kind (repeatable), mission_id, q, location, start_time, end_time. fingerprint_scope says which stored fingerprint covers a record; it is never a verification."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"evidence listed\", function () {",
+                  "    const r = pm.response.json();",
+                  "    pm.expect(r.items.length <= r.pagination.page_size).to.eql(true);",
+                  "    for (const i of r.items) {",
+                  "        pm.expect(i.scope).to.eql(\"PERSISTED\");",
+                  "        pm.expect([\"ANALYSIS_INPUT\", \"ANALYSIS_OUTPUT\", \"NOT_COVERED\"]).to.include(i.fingerprint_scope);",
+                  "    }",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Rule hits and incidents of a mission mentioning smoke",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/evidence?kind=RULE_HIT&kind=INCIDENT&mission_id={{mission_id}}&q=smoke",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "evidence"
+              ],
+              "query": [
+                {
+                  "key": "kind",
+                  "value": "RULE_HIT"
+                },
+                {
+                  "key": "kind",
+                  "value": "INCIDENT"
+                },
+                {
+                  "key": "mission_id",
+                  "value": "{{mission_id}}"
+                },
+                {
+                  "key": "q",
+                  "value": "smoke"
+                }
+              ]
+            },
+            "description": "Filters combine: only these kinds, of this mission, whose ID or stored text contains the text (case-insensitive, plain text)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });",
+                  "pm.test(\"only the requested kinds\", function () {",
+                  "    for (const i of pm.response.json().items) {",
+                  "        pm.expect([\"RULE_HIT\", \"INCIDENT\"]).to.include(i.kind);",
+                  "    }",
                   "});"
                 ]
               }

@@ -5,7 +5,7 @@ are never printed, and neither is the database host.
 
     python scripts/check_turso.py              # READ-ONLY: reachability, latency, schema version, every
                                                # table/index/trigger and its SQL definition against the
-                                               # SQLite migrations v1-v5, foreign keys of existing rows
+                                               # SQLite migrations, foreign keys of existing rows
     python scripts/check_turso.py --workflow   # WRITES: provisions an EMPTY database and runs the SIMULATED
                                                # demo mission end to end. Use a throwaway database.
 
@@ -103,7 +103,7 @@ def read_only_checks(url: str, token: str) -> dict[str, Any]:
             report(not diff.missing, "schema objects present",
                    f"MISSING {len(diff.missing)}: {', '.join(diff.missing[:8])}" if diff.missing
                    else f"all {len(expected_schema())} tables, indexes and triggers")
-            report(not diff.different, "schema definitions match the SQLite migrations v1-v5",
+            report(not diff.different, f"schema definitions match the SQLite migrations v1-v{LATEST_VERSION}",
                    f"DIFFERENT {len(diff.different)}: {', '.join(diff.different[:8])}" if diff.different
                    else "identical apart from whitespace")
             if diff.extra:

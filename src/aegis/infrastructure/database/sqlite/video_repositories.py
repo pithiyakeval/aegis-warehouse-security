@@ -137,11 +137,16 @@ class SQLiteMissionRepository:
         raise ConcurrentUpdateError(f"Mission {mission.mission_id} is now {exists['status']} (expected "
                                     f"{expected_status}); it was changed by someone else. Reload it.")
 
-    def list_page(self, limit: int = DEFAULT_PAGE_SIZE, offset: int = 0) -> Page[VideoMission]:
+    def list_page(self, limit: int = DEFAULT_PAGE_SIZE, offset: int = 0, *,
+                  allowed: frozenset[str] | None = None) -> Page[VideoMission]:
         check_page(limit, offset)
-        total = int(self._db.scalar("SELECT COUNT(*) FROM missions"))
-        rows = self._db.query(f"{self._SELECT} ORDER BY m.started_at IS NULL, m.started_at DESC,"
-                              " m.created_at DESC, m.mission_id LIMIT ? OFFSET ?", (limit, offset))
+        if allowed == frozenset():
+            return Page((), 0, limit, offset)
+        ids = tuple(sorted(allowed or ()))
+        clause = " WHERE m.mission_id IN (" + ",".join("?" for _ in ids) + ")" if ids else ""
+        total = int(self._db.scalar("SELECT COUNT(*) FROM missions m" + clause, ids))
+        rows = self._db.query(f"{self._SELECT}{clause} ORDER BY m.started_at IS NULL, m.started_at DESC,"
+                              " m.created_at DESC, m.mission_id LIMIT ? OFFSET ?", (*ids, limit, offset))
         return Page(tuple(self._to_mission(r) for r in rows), total, limit, offset)
 
     def delete_simulated(self, mission_id: str) -> bool:

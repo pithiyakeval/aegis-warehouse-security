@@ -33,12 +33,15 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from aegis.core.analyst_diagnostics import event
 from aegis.core.exceptions import (
     LLMResponseError,
     LLMStructuredOutputError,
     LLMTemporarilyUnavailableError,
+    LLMTimeoutError,
     LLMUnavailableError,
 )
+from aegis.core.investigation_budget import output_limit, provider_timeout, transport_retry
 from aegis.domain.llm import ChatMessage, ChatReply, ModelStatus, ToolCall
 from aegis.infrastructure.llm.transcript import EVIDENCE_HEADER as EVIDENCE_HEADER
 from aegis.infrastructure.llm.transcript import FINALIZE_REQUEST as FINALIZE_REQUEST
@@ -149,6 +152,8 @@ class GroqChatModel:
                 retryable = exc.code == 429 and retry and attempt == 1
                 if retryable and wait is not None and wait <= self._max_wait:
                     log.warning("groq rate limited; retrying once", extra={"wait_seconds": wait})
+                    transport_retry(wait)
+                    event("retry", stage="groq_429", attempt=2, wait_seconds=wait)
                     self._sleep(wait)
                     continue
                 raise self._http_error(exc.code, detail, wait, error_code, structured) from None
@@ -158,23 +163,27 @@ class GroqChatModel:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "Authorization": f"Bearer {self._api_key}",
             "User-Agent": USER_AGENT,
         }
         data = json.dumps(body).encode("utf-8") if body is not None else None
         request = urllib.request.Request(
             f"{self._base}{path}", data=data, headers=headers, method="POST" if body is not None else "GET"
         )
+        if self._api_key:
+            request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
+        timeout = provider_timeout(timeout)
+        phase = "provider_transport"
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
+                phase = "provider_response"
                 raw = response.read()
         except urllib.error.HTTPError:
             raise
         except TimeoutError:
-            raise self._timed_out(timeout) from None
+            raise self._timed_out(timeout, phase) from None
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, TimeoutError | socket.timeout):
-                raise self._timed_out(timeout) from None
+                raise self._timed_out(timeout, "provider_connection") from None
             raise LLMTemporarilyUnavailableError(
                 f"Groq ({self._base}) is not reachable ({exc.reason})."
             ) from None
@@ -188,10 +197,11 @@ class GroqChatModel:
             raise LLMResponseError("Groq returned JSON that is not an object.")
         return parsed
 
-    def _timed_out(self, timeout: float) -> LLMUnavailableError:
-        return LLMTemporarilyUnavailableError(
+    def _timed_out(self, timeout: float, phase: str) -> LLMUnavailableError:
+        return LLMTimeoutError(
             f"The Groq model '{self._model}' did not answer within {timeout:.0f} s "
-            "(AEGIS_LLM_TIMEOUT_SECONDS)."
+            "(AEGIS_LLM_TIMEOUT_SECONDS).",
+            phase=phase,
         )
 
     def _http_error(
@@ -276,7 +286,9 @@ class GroqChatModel:
             "model": self._model,
             "messages": _wire_messages(_final_answer_messages(messages) if finalizing else messages),
             "temperature": self._temperature,
-            "max_completion_tokens": limit + (REASONING_HEADROOM_TOKENS if self._is_gpt_oss else 0),
+            "max_completion_tokens": output_limit(
+                limit + (REASONING_HEADROOM_TOKENS if self._is_gpt_oss else 0)
+            ),
             "stream": False,
         }
         if self._is_gpt_oss and self._reasoning_effort:
@@ -490,8 +502,10 @@ def _generation_shape(value: Any) -> tuple[str, int]:
         parsed = json.loads(stripped)
     except json.JSONDecodeError:
         return ("invalid_json" if stripped[:1] in "{[" else "text"), len(value)
-    if isinstance(parsed, dict) and isinstance(parsed.get("name"), str) and (
-        "arguments" in parsed or "parameters" in parsed
+    if (
+        isinstance(parsed, dict)
+        and isinstance(parsed.get("name"), str)
+        and ("arguments" in parsed or "parameters" in parsed)
     ):
         return "tool_call", len(value)
     return "json", len(value)

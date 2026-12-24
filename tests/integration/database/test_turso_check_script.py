@@ -78,9 +78,9 @@ def test_the_read_only_check_compares_a_provisioned_schema_and_changes_nothing(c
     assert cli.main([]) == 0
     out = output_of(capsys)
     assert "PASS  schema objects present" in out
-    assert "PASS  schema definitions match the SQLite migrations v1-v5" in out
+    assert "PASS  schema definitions match the SQLite migrations v1-v6" in out
     assert "PASS  existing rows satisfy every foreign key" in out
-    assert "PRAGMA user_version reads 0; AEGIS records schema v5" in out and "read-only on Turso" in out
+    assert "PRAGMA user_version reads 0; AEGIS records schema v6" in out and "read-only on Turso" in out
     assert _snapshot(turso) == before
 
 
@@ -95,7 +95,7 @@ def test_the_read_only_check_reports_missing_different_and_extra_objects(cli, tu
     assert cli.main([]) == 1
     out = output_of(capsys)
     assert "FAIL  schema objects present - MISSING 1: trigger incident_audit_no_update" in out
-    assert ("FAIL  schema definitions match the SQLite migrations v1-v5 - DIFFERENT 1: "
+    assert ("FAIL  schema definitions match the SQLite migrations v1-v6 - DIFFERENT 1: "
             "index idx_missions_started") in out
     assert "NOTE  objects not created by AEGIS (left untouched): table operator_scratch" in out
     assert _snapshot(turso) == before

@@ -13,6 +13,7 @@ it as a standalone page script, which rendered blank (each module only defines
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 
 import streamlit as st
@@ -71,6 +72,12 @@ def _follow_requested_navigation(current: str, pages: dict[str, st.Page]) -> Non
 def main() -> None:
     st.set_page_config(page_title="AEGIS | Security Operations", page_icon="⬡",
                        layout="wide", initial_sidebar_state="auto")
+    # Direct Python workspaces have no per-user authorization layer.
+    if (os.getenv("AEGIS_ISOLATED_DEMO") != "1" or "AEGIS_IDENTITIES" in os.environ
+            or settings().environment != "development" or settings().api_auth_enabled
+            or settings().uses_turso or st.context.headers):
+        st.error("This dashboard is restricted to isolated offline demonstrations.")
+        st.stop()
     inject_styles()
     configure_logging(settings().log_level)
     init_session_state()

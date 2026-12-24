@@ -1,0 +1,11 @@
+[Unit]
+Description=Check local AEGIS dependencies
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+ExecStart=/srv/aegis/current/.venv/bin/python -I /srv/aegis/current/deploy/staging/probe.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+TimeoutStartSec=30

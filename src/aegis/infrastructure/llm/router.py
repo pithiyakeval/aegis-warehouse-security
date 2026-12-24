@@ -24,7 +24,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from aegis.core.exceptions import LLMTemporarilyUnavailableError, LLMUnavailableError
+from aegis.core.analyst_diagnostics import event, operation
+from aegis.core.exceptions import LLMTemporarilyUnavailableError, LLMTimeoutError, LLMUnavailableError
+from aegis.core.investigation_budget import transport_retry
 from aegis.domain.llm import ChatMessage, ChatReply, ModelStatus
 
 log = logging.getLogger(__name__)
@@ -140,10 +142,20 @@ class FallbackChatModel:
                 switched.append(f"{provider.label} is cooling down ({wait:.0f} s left)")
                 continue
             try:
-                reply = provider.model.chat(messages, tools, response_format, max_tokens)
+                if failed_now:
+                    transport_retry()
+                    event("retry", stage="provider_fallback", provider=provider.key)
+                with operation("provider", provider=provider.key):
+                    reply = provider.model.chat(messages, tools, response_format, max_tokens)
             except LLMTemporarilyUnavailableError as exc:
                 cooldown = _cooldown(exc.retry_after)
-                why = "rate limit reached" if exc.rate_limited else "temporarily unavailable"
+                why = (
+                    "rate limit reached"
+                    if exc.rate_limited
+                    else "did not answer in time"
+                    if isinstance(exc, LLMTimeoutError)
+                    else "temporarily unavailable"
+                )
                 self._health.cool(provider.key, cooldown, why)
                 log.warning(
                     "llm provider unavailable; trying the next one",
@@ -164,6 +176,8 @@ class FallbackChatModel:
                 text = f"{'; '.join(switched)}. Continuing investigation with {provider.label}."
                 notice = text[0].upper() + text[1:]
             return reply.model_copy(update={"provider": provider.key, "notice": notice})
+        # The aggregate retry hint may reflect a timeout cooldown, even without a quota error.
+        event("providers_exhausted")
         raise self._exhausted(problems)
 
     def status(self) -> ModelStatus:

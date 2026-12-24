@@ -79,13 +79,20 @@ class Settings:
     llm_max_tokens: int = 1200
     llm_temperature: float = 0.2
     llm_context_tokens: int = 16384
+    analyst_profile: str = "standard"
 
     def __post_init__(self) -> None:
+        if self.analyst_profile not in ("standard", "compact-v1"):
+            raise ConfigurationError("Unknown analyst profile")
+        if self.analyst_profile == "compact-v1" and self.llm_fallback != "none":
+            raise ConfigurationError("Compact qualification requires AEGIS_LLM_FALLBACK=none")
         if self.database_backend is not None and self.database_backend not in DATABASE_BACKENDS:
             raise ConfigurationError(f"AEGIS_DATABASE_BACKEND must be one of {', '.join(DATABASE_BACKENDS)}, "
                                      f"got {self.database_backend!r}")
         if bool(self.turso_database_url) != bool(self.turso_auth_token):
             raise ConfigurationError("TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be configured together")
+        if self.ollama_api_key:
+            _secure_url({}, "AEGIS_OLLAMA_BASE_URL", self.ollama_base_url)
         if self.turso_database_url:
             _check_turso_url(self.turso_database_url)
         if self.database_backend == "turso" and not self.turso_database_url:
@@ -184,6 +191,7 @@ class Settings:
             llm_fallback=_choice(env, "AEGIS_LLM_FALLBACK", defaults.llm_fallback, LLM_FALLBACKS),
             llm_timeout_seconds=_positive_int(env, "AEGIS_LLM_TIMEOUT_SECONDS", defaults.llm_timeout_seconds),
             llm_max_tokens=_positive_int(env, "AEGIS_LLM_MAX_TOKENS", defaults.llm_max_tokens),
+            analyst_profile=_choice(env, "AEGIS_ANALYST_PROFILE", "standard", ("standard", "compact-v1")),
             llm_temperature=_temperature(env, "AEGIS_LLM_TEMPERATURE", defaults.llm_temperature),
             llm_context_tokens=_positive_int(env, "AEGIS_LLM_CONTEXT_TOKENS", defaults.llm_context_tokens),
         )

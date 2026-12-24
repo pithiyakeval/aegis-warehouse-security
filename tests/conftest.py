@@ -11,6 +11,27 @@ REPO = Path(__file__).resolve().parents[1]
 DEMO = "AEGIS-DEMO-001"
 
 
+@pytest.fixture(autouse=True)
+def isolated_single_tenant_fixtures(request, monkeypatch):
+    """Retain the original local, single-tenant API and offline dashboard test contracts.
+
+    Only pre-identity suites opt in. New tests and deployed entry points default to deny.
+    """
+    path = request.path.relative_to(REPO).as_posix()
+    if path in {
+        "tests/analyst/test_analyst_api.py", "tests/analyst/test_analyst_api_hardening.py",
+        "tests/analyst/test_smoke_production_script.py", "tests/analyst/test_analyst_dashboard.py",
+        "tests/dashboard/test_dashboard.py", "tests/dashboard/test_incident_intelligence.py",
+        "tests/dashboard/test_review_isolation.py", "tests/dashboard/test_workspaces.py",
+        "tests/api/test_errors.py", "tests/api/test_evidence_api.py", "tests/api/test_lab_save.py",
+        "tests/api/test_openapi.py", "tests/api/test_health.py", "tests/api/test_telemetry.py",
+        "tests/api/test_persistence.py", "tests/api/test_security.py", "tests/api/test_system_status.py",
+        "tests/api/test_missions.py", "tests/api/test_analysis.py", "tests/api/test_frames.py",
+    }:
+        monkeypatch.delenv("AEGIS_IDENTITIES", raising=False)
+        monkeypatch.setenv("AEGIS_ISOLATED_DEMO", "1")
+
+
 @pytest.fixture(scope="session")
 def fleet_template(tmp_path_factory) -> Path:
     """The analysed demo mission plus the 12 synthetic missions, built once per test session.

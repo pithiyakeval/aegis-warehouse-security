@@ -39,7 +39,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -335,3 +335,121 @@ def event_sort_key(event: EvidenceEvent) -> tuple[int, str, int, int, str]:
     assert event.recorded_at is not None              # guaranteed by the validator
     return (1, event.recorded_at.isoformat(timespec="microseconds"), EVENT_RANK[event.kind],
             event.sequence, event.event_id)
+
+
+# ---------------------------------------------------------------- the evidence registry (read side)
+PERSISTED_KINDS: tuple[EvidenceKind, ...] = (
+    EvidenceKind.MISSION, EvidenceKind.FRAME, EvidenceKind.TELEMETRY, EvidenceKind.DETECTION,
+    EvidenceKind.RULE_HIT, EvidenceKind.INCIDENT, EvidenceKind.NOTIFICATION, EvidenceKind.AUDIT,
+)
+
+# Order of records that share the same site-local instant (cause before effect).
+KIND_RANK: dict[EvidenceKind, int] = {kind: n for n, kind in enumerate(PERSISTED_KINDS)}
+
+
+class FingerprintScope(StrEnum):
+    """What a stored fingerprint says about a record. A fingerprint being RECORDED is never a
+    verification: nothing on the read side re-computes or compares it.
+
+    ANALYSIS_INPUT: the record is of a kind the mission analysis's evidence fingerprint covers
+        (the mission, its frames with their correlation, and all its telemetry), and that
+        fingerprint is stored.
+    ANALYSIS_OUTPUT: the record was produced by the stored analysis. Its inputs and settings are
+        fingerprinted; the record itself has no fingerprint of its own.
+    NOT_COVERED: no stored fingerprint covers it (the mission was never analysed, or the record is
+        a person's review action).
+    """
+
+    ANALYSIS_INPUT = "ANALYSIS_INPUT"
+    ANALYSIS_OUTPUT = "ANALYSIS_OUTPUT"
+    NOT_COVERED = "NOT_COVERED"
+
+
+_ANALYSIS_INPUT_KINDS = frozenset({EvidenceKind.MISSION, EvidenceKind.FRAME, EvidenceKind.TELEMETRY})
+_ANALYSIS_OUTPUT_KINDS = frozenset({EvidenceKind.DETECTION, EvidenceKind.RULE_HIT, EvidenceKind.INCIDENT,
+                                    EvidenceKind.NOTIFICATION})
+
+
+def fingerprint_scope(kind: EvidenceKind, analysed: bool) -> FingerprintScope:
+    """Which stored fingerprint (if any) covers a record of this kind; see ``FingerprintScope``."""
+    if analysed and kind in _ANALYSIS_INPUT_KINDS:
+        return FingerprintScope.ANALYSIS_INPUT
+    if analysed and kind in _ANALYSIS_OUTPUT_KINDS:
+        return FingerprintScope.ANALYSIS_OUTPUT
+    return FingerprintScope.NOT_COVERED
+
+
+class EvidenceQuery(BaseModel):
+    """Filter for the evidence registry. Every filter is optional; all given ones must match.
+
+    ``text`` is a case-insensitive substring of the evidence ID or the record's own text (frame
+    description, title, mission name, detection label, review action); wildcards are literal.
+    ``start``/``end`` bound the site-local ``occurred_at`` inclusively, so a time bound leaves out
+    review actions, which have only a system time.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kinds: frozenset[EvidenceKind] | None = None    # None = every persisted kind
+    mission_id: str | None = None
+    allowed_missions: frozenset[str] | None = None
+    text: str | None = None
+    location: str | None = None
+    start: datetime | None = None
+    end: datetime | None = None
+
+    @model_validator(mode="after")
+    def _valid(self) -> EvidenceQuery:
+        if self.kinds is not None:
+            if not self.kinds:
+                raise ValueError("give at least one evidence kind, or none to include every kind")
+            if not self.kinds <= set(PERSISTED_KINDS):
+                raise ValueError("only persisted evidence kinds are listed; session IDs are never stored")
+        for t in (self.start, self.end):
+            if t is not None and t.tzinfo is not None:
+                raise ValueError("evidence time bounds are naive site-local times")
+        if self.start is not None and self.end is not None and self.end < self.start:
+            raise ValueError("the end of the time range is before its start")
+        return self
+
+
+class EvidenceEntry(BaseModel):
+    """One row of the evidence registry: a stored record's identity and where it sits.
+
+    ``recorded_at`` is the system time (UTC) the record was stored: ``created_at`` for missions,
+    frames and telemetry, the analysis time for records the analysis produced, the action time for
+    review actions. It is not a custody event.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    evidence_id: str
+    kind: EvidenceKind
+    mission_id: str | None
+    frame_id: str | None = None           # the frame the record is or belongs to
+    incident_id: str | None = None        # the incident the record is or belongs to
+    occurred_at: datetime | None          # site-local; None only for review actions
+    recorded_at: datetime | None
+    location: str | None = None
+    level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] | None = None   # hits, incidents, notifications
+    summary: str
+    source: DataSource | None             # None only when the record has no mission
+    analysis_version: int | None = None   # the mission's stored analysis, if any
+    analysed_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _times_are_consistent(self) -> EvidenceEntry:
+        if self.kind not in PERSISTED_KINDS:
+            raise ValueError("the registry lists persisted evidence only")
+        if self.occurred_at is not None and self.occurred_at.tzinfo is not None:
+            raise ValueError("occurred_at is a naive site-local time")
+        for t in (self.recorded_at, self.analysed_at):
+            if t is not None and t.tzinfo is None:
+                raise ValueError("system times carry an offset")
+        return self
+
+    @property
+    def fingerprint_scope(self) -> FingerprintScope:
+        if self.kind is EvidenceKind.AUDIT:
+            return FingerprintScope.NOT_COVERED
+        return fingerprint_scope(self.kind, self.analysis_version is not None)

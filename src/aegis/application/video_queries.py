@@ -80,7 +80,10 @@ class MissionQueries:
         self._telemetry = telemetry
         self._correlations = correlations
 
-    def list_missions(self, limit: int = DEFAULT_PAGE_SIZE, offset: int = 0) -> Page[VideoMission]:
+    def list_missions(self, limit: int = DEFAULT_PAGE_SIZE, offset: int = 0, *,
+                      allowed: frozenset[str] | None = None) -> Page[VideoMission]:
+        if allowed is not None:
+            return self._missions.list_page(limit, offset, allowed=allowed)
         return self._missions.list_page(limit, offset)
 
     def get_mission(self, mission_id: str) -> MissionSummary | None:

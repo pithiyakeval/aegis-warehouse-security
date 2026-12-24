@@ -128,6 +128,8 @@ async def _aegis_error(request: Request, exc: Exception) -> JSONResponse:
         # LLM messages are operator-safe (endpoint, model, timeout; never the API key or the prompt).
         message = (str(exc) if code in {"DATA_INTEGRITY_ERROR", "LLM_UNAVAILABLE", "LLM_BAD_RESPONSE"}
                    else "The database is unavailable or busy. Try again shortly.")
+        if getattr(request.state, "user", None):
+            message = "The requested service is unavailable."
         retry_after = exc.retry_after if isinstance(exc, LLMTemporarilyUnavailableError) else None
         details = None
         if isinstance(exc, InvestigationInterruptedError):
@@ -135,7 +137,16 @@ async def _aegis_error(request: Request, exc: Exception) -> JSONResponse:
             # and kept for resumption without re-running tools when ``resumable``.
             details = {"investigation_id": exc.investigation_id, "resumable": exc.resumable,
                        "partial_response": exc.partial}
+            if getattr(request.state, "user", None):
+                details["stored"] = getattr(request.state, "stored", False)
+                details["session_only"] = getattr(request.state, "session_only", False)
+                if details["session_only"]:
+                    message = "Interrupted. Recovery is session-only and will be lost on restart."
+                elif not details["stored"]:
+                    message = "The investigation was interrupted and could not be saved."
         return _respond(request, status, code, message, details, retry_after)
+    if isinstance(exc, AmbiguousEvidenceIdError) and getattr(request.state, "user", None):
+        return _respond(request, 404, "NOT_FOUND", "Record not found.")
     if isinstance(exc, AmbiguousEvidenceIdError):          # list every reading; the client chooses
         candidates = [{"kind": kind, "mission_id": mission} for kind, mission in exc.candidates]
         return _respond(request, status, code, str(exc), {"candidates": candidates})
@@ -165,8 +176,9 @@ async def _http_error(request: Request, exc: Exception) -> JSONResponse:
                     "The request could not be processed.")
 
 
-async def _unexpected(request: Request, exc: Exception) -> JSONResponse:
-    log.exception("unexpected error", extra={"request_id": _request_id(request), "path": request.url.path})
+async def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+    log.error("unexpected error", extra={"request_id": _request_id(request),
+                                         "error_type": type(exc).__name__})
     return _respond(request, 500, "INTERNAL_ERROR", "An unexpected error occurred.",
                     {"request_id": _request_id(request)})
 
@@ -177,4 +189,4 @@ def register_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(RequestValidationError, _request_validation)
     app.add_exception_handler(ValidationError, _domain_validation)
     app.add_exception_handler(StarletteHTTPException, _http_error)
-    app.add_exception_handler(Exception, _unexpected)
+    app.add_exception_handler(Exception, unexpected_error)

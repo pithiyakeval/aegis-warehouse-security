@@ -56,7 +56,8 @@ def table_digests(db: sqlite3.Connection) -> dict[str, tuple[int, str]]:
     """(row count, SHA-256 of every row) per table, independent of physical row order."""
     digests: dict[str, tuple[int, str]] = {}
     for table in _user_tables(db):
-        rows = sorted(repr(tuple(r)) for r in db.execute(f'SELECT * FROM "{table}"').fetchall())
+        identifier = table.replace('"', '""')
+        rows = sorted(repr(tuple(r)) for r in db.execute(f'SELECT * FROM "{identifier}"').fetchall())
         h = hashlib.sha256()
         for row in rows:
             h.update(row.encode("utf-8"))

@@ -142,6 +142,23 @@ def test_the_read_key_reads_but_never_writes(secured: TestClient) -> None:
     )  # nothing written
 
 
+def test_the_fleet_incident_list_needs_a_key_and_the_read_key_suffices(secured: TestClient) -> None:
+    fleet = "/api/v1/incidents"
+    assert secured.get(fleet).status_code == 401
+    assert secured.get(fleet, headers=auth("wrong" * 10)).status_code == 401
+    assert secured.get(fleet, headers=auth(READER)).status_code == 200
+    assert secured.post(fleet, headers=auth(OPERATOR)).status_code == 405       # there is no write
+
+
+def test_the_evidence_registry_needs_a_key_and_the_read_key_suffices(secured: TestClient) -> None:
+    registry = "/api/v1/evidence"
+    assert secured.get(registry).status_code == 401
+    assert secured.get(registry, headers=auth("wrong" * 10)).status_code == 401
+    r = secured.get(registry, headers=auth(READER))
+    assert r.status_code == 200 and r.headers.get("x-request-id")
+    assert secured.post(registry, headers=auth(OPERATOR)).status_code == 405    # there is no write
+
+
 def test_with_authentication_the_operator_may_analyse_from_another_machine(secured: TestClient) -> None:
     r = secured.post(f"{MISSIONS}/AEGIS-DEMO-001/analysis", headers=auth(OPERATOR))
     assert r.status_code in (200, 201, 409) and r.json().get("error", {}).get("code") != "LOCALHOST_ONLY"

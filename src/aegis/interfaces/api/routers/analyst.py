@@ -4,7 +4,7 @@ Every question spends language-model compute (or paid tokens on a remote provide
 routes are never open to anonymous callers: with authentication enabled (``AEGIS_API_KEY``) they
 need the OPERATOR key and are rate limited; without it they exist only on a loopback-bound API
 and accept only local clients (like the analysis write, decision D8). The analyst reads
-evidence; it writes nothing to the database.
+evidence. Authenticated history is stored in a separate journal.
 """
 
 from __future__ import annotations
@@ -14,9 +14,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Path, Request
 
 from aegis.application.analyst.llm import ChatModel
+from aegis.core.analyst_diagnostics import event, fields
 from aegis.core.exceptions import LLMUnavailableError
 from aegis.domain.llm import ModelStatus
 from aegis.interfaces.api.dependencies import AnalystDep, SettingsDep, get_chat_model, require_trusted_caller
+from aegis.interfaces.api.investigations import Run
 from aegis.interfaces.api.schemas.analyst import AnalystAnswerResponse, AnalystQuestion, AnalystStatusResponse
 from aegis.interfaces.api.schemas.common import MissionIdPath, errors
 
@@ -40,7 +42,8 @@ def _optional_model(request: Request) -> ChatModel | LLMUnavailableError:
     responses=errors(403),
 )
 def analyst_status(
-    settings: SettingsDep, model: Annotated[ChatModel | LLMUnavailableError, Depends(_optional_model)]
+    request: Request, settings: SettingsDep,
+    model: Annotated[ChatModel | LLMUnavailableError, Depends(_optional_model)]
 ) -> AnalystStatusResponse:
     """Probes the configured provider now (Ollama: reachable, model installed, tool calling
     declared; Groq / Gemini: API key set and accepted, model offered). With automatic fallback
@@ -57,10 +60,17 @@ def analyst_status(
                 reachable=False,
                 model_available=False,
                 supports_tools=False,
-                detail=str(model),
+                detail="Provider unavailable." if request.state.user else str(model),
             )
         )
-    return AnalystStatusResponse.of(model.status())
+    status = AnalystStatusResponse.of(model.status())
+    if request.state.user:
+        status.endpoint = ""
+        status.notice = None
+        status.detail = "Provider ready." if status.ready else "Provider unavailable."
+        if status.fallback:
+            status.fallback.detail = "Provider ready." if status.fallback.ready else "Provider unavailable."
+    return status
 
 
 @router.post(
@@ -70,7 +80,7 @@ def analyst_status(
     responses=errors(401, 403, 404, 422, 429, 502, 503),
 )
 def ask_analyst(
-    mission_id: MissionIdPath, body: AnalystQuestion, analyst: AnalystDep
+    request: Request, mission_id: MissionIdPath, body: AnalystQuestion, analyst: AnalystDep
 ) -> AnalystAnswerResponse:
     """The model investigates the mission by calling evidence tools (at most 4 rounds and 8 tool
     executions), then answers in a fixed JSON structure. Every cited evidence ID is checked against
@@ -87,7 +97,14 @@ def ask_analyst(
     and `details.investigation_id`; while `details.resumable` is true, `POST
     .../analyst/investigations/{investigation_id}/resume` writes the answer from that evidence
     without re-running any tool. The same applies to `status: NO_VALID_ANSWER` responses."""
-    response, conversation = analyst.ask(mission_id, body.question, body.conversation)
+    with fields(request_id=request.state.request_id, action="ask"):
+        event("request_accepted")
+        if request.state.user:
+            run = Run(request, mission_id)
+            prior = run.prior(body.conversation)
+            with run.execute():
+                return run.finish(*analyst.ask(mission_id, body.question, prior))
+        response, conversation = analyst.ask(mission_id, body.question, body.conversation)
     return AnalystAnswerResponse(response=response, conversation=conversation)
 
 
@@ -98,12 +115,18 @@ def ask_analyst(
     responses=errors(401, 403, 404, 422, 429, 502, 503),
 )
 def resume_investigation(
-    mission_id: MissionIdPath, investigation_id: InvestigationIdPath, analyst: AnalystDep
+    request: Request, mission_id: MissionIdPath, investigation_id: InvestigationIdPath, analyst: AnalystDep
 ) -> AnalystAnswerResponse:
     """The final answer of an investigation that no model could finish, written now from the evidence
-    it had ALREADY retrieved: no tool runs and nothing is re-read. Investigations are kept in this
-    process for 30 minutes and only for their own mission. **404** `INVESTIGATION_NOT_FOUND` when it
-    expired, was already resumed, or the service restarted (ask the question again); **503** again,
+    it had already retrieved. No discovery tool runs. Citation validation can recheck IDs.
+    The original subject, mission and execution deadline apply after restart.
+    **404** for unavailable or consumed checkpoints, **503** again,
     with the investigation still kept, if no model is available yet."""
-    response, conversation = analyst.resume(mission_id, investigation_id)
+    with fields(request_id=request.state.request_id, action="resume"):
+        event("request_accepted")
+        if request.state.user:
+            run = Run(request, mission_id)
+            with run.execute(investigation_id):
+                return run.finish(*analyst.resume(mission_id, investigation_id))
+        response, conversation = analyst.resume(mission_id, investigation_id)
     return AnalystAnswerResponse(response=response, conversation=conversation)

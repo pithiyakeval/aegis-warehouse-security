@@ -61,6 +61,14 @@ def test_an_empty_database_gets_exactly_the_migrated_sqlite_schema_in_one_atomic
         assert version_rows == [(1, LATEST_VERSION)]
 
 
+def test_worker_refuses_empty_store_without_provisioning(turso):
+    with pytest.raises(DatabaseSchemaError, match="existing evidence"):
+        TursoDatabase(URL, TOKEN, provision=False)
+    assert turso.count("sequence") == 0
+    with closing(turso.raw()) as raw:
+        assert raw.execute(SCHEMA, ("",)).fetchall() == []
+
+
 def test_reopening_a_provisioned_database_verifies_it_and_changes_nothing(turso):
     TursoDatabase(URL, TOKEN).close()
     with closing(turso.raw()) as raw:

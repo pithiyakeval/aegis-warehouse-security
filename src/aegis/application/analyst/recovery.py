@@ -1,13 +1,8 @@
-"""Investigations kept for resumption after a language-model failure.
+"""Bounded process-local agent handoff for interrupted investigations.
 
-When no model can write the final answer (every provider rate limited or down, or no valid
-structured answer), the agent keeps the investigation: the messages exchanged, the tool results
-(stored evidence) and the trace. ``InvestigationAgent.resume`` then writes the final answer from
-that same evidence; no tool runs again and nothing is re-fetched from the database.
-
-Process-local and bounded: at most ``capacity`` investigations, each for ``ttl_seconds``. A
-restart (or a sleeping free-tier instance) loses them; the question is then simply asked again.
-Nothing here is persisted, so nothing written by a model reaches the database.
+The authenticated API uses this within a request only. The private journal stores
+checkpoints across requests and processes. Standalone callers supplying this map
+without a journal retain only in-process recovery.
 """
 
 from __future__ import annotations

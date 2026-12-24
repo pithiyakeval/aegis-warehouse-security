@@ -41,8 +41,10 @@ from aegis.core.exceptions import (
     LLMResponseError,
     LLMStructuredOutputError,
     LLMTemporarilyUnavailableError,
+    LLMTimeoutError,
     LLMUnavailableError,
 )
+from aegis.core.investigation_budget import output_limit, provider_timeout
 from aegis.domain.llm import ChatMessage, ChatReply, ModelStatus, ToolCall
 from aegis.infrastructure.llm.transcript import final_answer_messages, take_call
 
@@ -142,9 +144,12 @@ class GeminiChatModel:
         limit = min(max_tokens, self._max_tokens) if max_tokens else self._max_tokens
         thinking = self._family.startswith(("gemini-3", "gemini-4"))
         config: dict[str, Any] = {
-            "max_output_tokens": limit + (THINKING_HEADROOM_TOKENS if thinking else 0),
+            "max_output_tokens": output_limit(limit + (THINKING_HEADROOM_TOKENS if thinking else 0)),
             "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
         }
+        timeout = provider_timeout(self._timeout)
+        if timeout < self._timeout:
+            config["http_options"] = types.HttpOptions(timeout=max(1, int(timeout * 1000)))
         if system:
             config["system_instruction"] = system
         if self._family.startswith(SAMPLING_FAMILIES):
@@ -166,7 +171,7 @@ class GeminiChatModel:
                 model=self._model, contents=contents, config=types.GenerateContentConfig(**config)
             ),
             structured=finalizing,
-            timeout=self._timeout,
+            timeout=timeout,
         )
         return self._reply(response, time.perf_counter() - started)
 
@@ -184,9 +189,15 @@ class GeminiChatModel:
             if not _is_transport_error(exc):
                 raise
             if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
-                raise LLMTemporarilyUnavailableError(
+                phase = {
+                    "ConnectTimeout": "provider_connection",
+                    "ReadTimeout": "provider_response",
+                    "GenerationTimeout": "model_generation",
+                }.get(type(exc).__name__, "provider_transport")
+                raise LLMTimeoutError(
                     f"The Gemini model '{self._model}' did not answer within {timeout:.0f} s "
-                    "(AEGIS_LLM_TIMEOUT_SECONDS)."
+                    "(AEGIS_LLM_TIMEOUT_SECONDS).",
+                    phase=phase,
                 ) from None
             raise LLMTemporarilyUnavailableError(f"Gemini is not reachable ({type(exc).__name__}).") from None
 

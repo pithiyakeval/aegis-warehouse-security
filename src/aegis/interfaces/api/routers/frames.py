@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
 from aegis.application.video_queries import MissionQueries
 from aegis.interfaces.api.dependencies import QueriesDep
 from aegis.interfaces.api.errors import ApiError
+from aegis.interfaces.api.identity import check_record
 from aegis.interfaces.api.schemas.common import (
     FrameIdPath,
     MissionIdPath,
@@ -62,9 +63,10 @@ def search_frames(mission_id: MissionIdPath, queries: QueriesDep,
 
 @router.get("/frames/{frame_id}", response_model=FrameResponse, summary="Get a frame",
             responses=errors(404, 422, 503))
-def get_frame(frame_id: FrameIdPath, queries: QueriesDep) -> FrameResponse:
+def get_frame(request: Request, frame_id: FrameIdPath, queries: QueriesDep) -> FrameResponse:
     """One frame with its stored telemetry match (and the matched telemetry record, if any)."""
     view = queries.get_frame(frame_id)
     if view is None:
         raise ApiError(404, "FRAME_NOT_FOUND", f"Frame {frame_id} does not exist.")
+    check_record(request, view.frame.mission_id)
     return FrameResponse.from_view(view)

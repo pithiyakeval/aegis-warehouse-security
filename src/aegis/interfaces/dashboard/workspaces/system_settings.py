@@ -54,6 +54,7 @@ ENV_NAME = {"environment": "AEGIS_ENV", "log_level": "AEGIS_LOG_LEVEL", "databas
             "groq_api_key": "GROQ_API_KEY", "groq_model": "AEGIS_GROQ_MODEL", "groq_base_url": "AEGIS_GROQ_BASE_URL",
             "gemini_api_key": "GEMINI_API_KEY", "gemini_model": "AEGIS_GEMINI_MODEL",
             "llm_fallback": "AEGIS_LLM_FALLBACK",
+            "analyst_profile": "AEGIS_ANALYST_PROFILE",
             "llm_timeout_seconds": "AEGIS_LLM_TIMEOUT_SECONDS", "llm_max_tokens": "AEGIS_LLM_MAX_TOKENS",
             "llm_temperature": "AEGIS_LLM_TEMPERATURE", "llm_context_tokens": "AEGIS_LLM_CONTEXT_TOKENS"}
 

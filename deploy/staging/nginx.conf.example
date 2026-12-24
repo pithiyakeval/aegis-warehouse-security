@@ -1,0 +1,29 @@
+# Include inside http {} on a dedicated staging host. Replace the reserved name and TLS paths.
+limit_req_zone $binary_remote_addr zone=aegis_stage:10m rate=12r/s;
+server {
+    listen 443 ssl;
+    server_name stage.example.invalid;
+    ssl_certificate /etc/aegis/tls/fullchain.pem;
+    ssl_certificate_key /etc/aegis/tls/key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    if ($host != stage.example.invalid) { return 421; }
+    access_log off;
+    client_max_body_size 1m;
+    add_header Strict-Transport-Security "max-age=86400" always;
+    location / {
+        limit_req zone=aegis_stage burst=60 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:3100;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Aegis-Identity "";
+        proxy_set_header Forwarded "";
+        proxy_set_header Connection "";
+        proxy_cache off;
+        proxy_buffering off;
+        proxy_read_timeout 930s;
+    }
+}

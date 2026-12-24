@@ -107,6 +107,12 @@ class _UrllibWithTimeout:
         self.timeout_s = timeout_s
 
     def _urlopen(self, request: Any, *args: Any, **kwargs: Any) -> Any:
+        # Never forward a driver bearer token on an HTTP redirect.
+        if isinstance(request, urllib.request.Request) and request.has_header("Authorization"):
+            token = request.get_header("Authorization")
+            request.remove_header("Authorization")
+            if token is not None:
+                request.add_unredirected_header("Authorization", token)
         kwargs.setdefault("timeout", self.timeout_s)
         return urllib.request.urlopen(request, *args, **kwargs)
 
@@ -460,7 +466,9 @@ def provisioning_script(schema: list[tuple[str, str, str]]) -> str:
 class TursoDatabase:
     """One Turso connection shared by a set of AEGIS repositories (thread-safe, one stream)."""
 
-    def __init__(self, url: str, auth_token: str, clock: Clock = utc_now) -> None:
+    def __init__(self, url: str, auth_token: str, clock: Clock = utc_now,
+                 *, provision: bool = True) -> None:
+        self._allow_provision = provision
         if not url or not auth_token:
             raise ValueError("A Turso database URL and auth token are required")
         self._driver = _load_driver()
@@ -509,6 +517,8 @@ class TursoDatabase:
                 f"to {LATEST_VERSION}. Upgrade AEGIS; the database was not modified.")
         schema = expected_schema()
         if version == 0:
+            if not self._allow_provision:
+                raise DatabaseSchemaError("Worker requires existing evidence storage.")
             self._provision_empty(schema)
         elif version < LATEST_VERSION:
             raise DatabaseSchemaError(

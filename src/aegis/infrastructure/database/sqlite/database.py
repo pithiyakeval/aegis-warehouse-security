@@ -19,6 +19,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from aegis.core.exceptions import DatabaseUnavailableError
@@ -34,16 +35,21 @@ def utc_now() -> datetime:
 
 
 class SQLiteDatabase:
-    def __init__(self, path: str = ":memory:", clock: Clock = utc_now, busy_timeout_s: float = 5.0) -> None:
+    def __init__(self, path: str = ":memory:", clock: Clock = utc_now, busy_timeout_s: float = 5.0,
+                 *, read_only: bool = False) -> None:
         self.path = path
         self.clock = clock
         self._lock = threading.RLock()
-        self._connection = sqlite3.connect(path, check_same_thread=False, timeout=busy_timeout_s,
-                                           isolation_level=None)
+        target = Path(path).resolve(strict=True).as_uri() + "?mode=ro" if read_only else path
+        self._connection = sqlite3.connect(target, check_same_thread=False, timeout=busy_timeout_s,
+                                           isolation_level=None, uri=read_only)
         try:
             self._connection.row_factory = sqlite3.Row
             self._connection.execute("PRAGMA foreign_keys = ON")
-            initialise(self._connection)
+            if read_only:
+                self._connection.execute("PRAGMA query_only=ON")
+            else:
+                initialise(self._connection)
         except BaseException:              # e.g. a newer schema: do not leak the open connection
             self._connection.close()
             raise
@@ -56,6 +62,18 @@ class SQLiteDatabase:
     def write(self) -> Iterator[sqlite3.Connection]:
         """One atomic transaction. Everything inside commits together or not at all."""
         with self._lock:
+            # A composed operation may call repositories which each own a write.
+            # The reentrant lock guarantees only this thread can join its transaction.
+            if self._connection.in_transaction:
+                self._connection.execute("SAVEPOINT aegis_nested")
+                try:
+                    yield self._connection
+                except BaseException:
+                    self._connection.execute("ROLLBACK TO aegis_nested")
+                    raise
+                finally:
+                    self._connection.execute("RELEASE aegis_nested")
+                return
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
             except sqlite3.OperationalError as exc:       # locked by another process, unreadable file

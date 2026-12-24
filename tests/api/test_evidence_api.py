@@ -154,6 +154,42 @@ def test_incident_filters_and_paging(analysed: TestClient) -> None:
     assert r.status_code == 422 and error_code(r) == "VALIDATION_ERROR"
 
 
+def test_fleet_incidents_match_the_per_mission_list(analysed: TestClient) -> None:
+    fleet = analysed.get(f"{API}/incidents", params={"page_size": 100}).json()
+    mission = analysed.get(f"{API}/missions/{DEMO}/incidents", params={"page_size": 100}).json()
+    assert fleet["items"] == mission["items"]                    # same records, same order, same shape
+    assert fleet["pagination"]["total_items"] == 3
+    assert (fleet["mission_total"], fleet["missions_read"], fleet["missions_truncated"]) == (1, 1, False)
+
+
+def test_fleet_incident_filters_and_paging(analysed: TestClient) -> None:
+    every = analysed.get(f"{API}/incidents").json()["items"]
+    order = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+    for level in order:
+        got = analysed.get(f"{API}/incidents", params={"min_level": level}).json()
+        want = [i["incident_id"] for i in every if order.index(i["level"]) >= order.index(level)]
+        assert [i["incident_id"] for i in got["items"]] == want
+        assert got["pagination"]["total_items"] == len(want)
+    for status in ("OPEN", "CLOSED"):
+        got = analysed.get(f"{API}/incidents", params={"auto_status": status}).json()["items"]
+        expected = [i["incident_id"] for i in every if i["auto_status"] == status]
+        assert [i["incident_id"] for i in got] == expected
+    assert len(analysed.get(f"{API}/incidents", params={"review_status": "NEW"}).json()["items"]) == 3
+    assert analysed.get(f"{API}/incidents", params={"review_status": "RESOLVED"}).json()["items"] == []
+    page = analysed.get(f"{API}/incidents", params={"page": 2, "page_size": 2}).json()
+    assert [i["incident_id"] for i in page["items"]] == [I3] and page["pagination"]["total_pages"] == 2
+    for bad in ({"min_level": "SEVERE"}, {"review_status": "DONE"}, {"page_size": 101}, {"page": 0}):
+        r = analysed.get(f"{API}/incidents", params=bad)
+        assert r.status_code == 422 and error_code(r) == "VALIDATION_ERROR", bad
+
+
+def test_fleet_incidents_are_empty_before_any_analysis(local: TestClient, demo_db: str) -> None:
+    before = digests(demo_db)
+    body = local.get(f"{API}/incidents").json()
+    assert body["items"] == [] and body["pagination"]["total_items"] == 0 and body["mission_total"] == 1
+    assert digests(demo_db) == before                            # a read writes nothing
+
+
 def test_unanalysed_mission_has_no_incidents(local: TestClient) -> None:
     body = local.get(f"{API}/missions/{DEMO}/incidents").json()
     assert body["items"] == [] and body["pagination"]["total_items"] == 0
@@ -341,13 +377,102 @@ def test_ambiguous_id_is_409_with_every_candidate(demo_db: str) -> None:
                                                                          ("MISSION", "AB-F000001")]
 
 
+# ---------------------------------------------------------------- registry (2026-12-16, additive, read-only)
+def registry(client: TestClient, **params: Any) -> dict[str, Any]:
+    r = client.get(f"{API}/evidence", params={"page_size": 100, **params})
+    assert r.status_code == 200, r.text
+    body: dict[str, Any] = r.json()
+    return body
+
+
+def every_entry(client: TestClient, **params: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        body = registry(client, page=page, **params)
+        items += body["items"]
+        if page >= body["pagination"]["total_pages"]:
+            return items
+        page += 1
+
+
+def test_the_registry_lists_every_stored_record_and_each_resolves(analysed: TestClient) -> None:
+    items = every_entry(analysed)
+    assert len({i["evidence_id"] for i in items}) == len(items)
+    analysis = analysed.get(f"{API}/missions/{DEMO}/analysis").json()["analysis"]
+    kinds = {k: [i for i in items if i["kind"] == k] for k in {i["kind"] for i in items}}
+    assert len(kinds["FRAME"]) == 24 and len(kinds["MISSION"]) == 1
+    assert len(kinds["INCIDENT"]) == analysis["incident_count"] == 3
+    assert len(kinds["RULE_HIT"]) == analysis["hit_count"]
+    assert len(kinds["NOTIFICATION"]) == analysis["notification_count"]
+    for item in items[::7]:                                          # a sample: every 7th record
+        resolved = analysed.get(f"{API}/evidence/{item['evidence_id']}").json()
+        assert (resolved["kind"], resolved["mission_id"]) == (item["kind"], item["mission_id"])
+    incident = kinds["INCIDENT"][0]
+    assert incident["level"] in ("LOW", "MEDIUM", "HIGH", "CRITICAL") and incident["scope"] == "PERSISTED"
+    occurred = incident["occurred_at"]
+    assert occurred and "+" not in occurred and not occurred.endswith("Z")
+    assert incident["recorded_at"].endswith("Z") and incident["analysed_at"] == incident["recorded_at"]
+
+
+def test_the_registry_reports_fingerprint_coverage_not_verification(
+        analysed: TestClient, local: TestClient) -> None:
+    for item in every_entry(analysed):
+        inputs = item["kind"] in ("MISSION", "FRAME", "TELEMETRY")
+        assert item["fingerprint_scope"] == ("ANALYSIS_INPUT" if inputs else "ANALYSIS_OUTPUT")
+        assert "verified" not in item                                 # nothing claims a check
+
+
+def test_before_analysis_only_inputs_are_listed_and_none_is_covered(local: TestClient) -> None:
+    items = every_entry(local)
+    assert {i["kind"] for i in items} == {"MISSION", "FRAME", "TELEMETRY"}
+    assert {i["fingerprint_scope"] for i in items} == {"NOT_COVERED"}
+    assert {i["analysis_version"] for i in items} == {None}
+
+
+def test_registry_filters_and_paging(analysed: TestClient) -> None:
+    every = every_entry(analysed)
+    hits = registry(analysed, kind=["RULE_HIT", "INCIDENT"])
+    assert {i["kind"] for i in hits["items"]} == {"RULE_HIT", "INCIDENT"}
+    assert hits["pagination"]["total_items"] == sum(i["kind"] in ("RULE_HIT", "INCIDENT") for i in every)
+    gate = registry(analysed, q="GATE")["items"]
+    assert gate and all("gate" in (i["evidence_id"] + i["summary"]).lower() for i in gate)
+    place = next(i["location"] for i in every if i["location"])
+    assert all(i["location"] == place for i in registry(analysed, location=place)["items"])
+    when = next(i["occurred_at"] for i in every if i["kind"] == "INCIDENT")
+    exact = registry(analysed, start_time=when, end_time=when)["items"]
+    assert exact and {i["occurred_at"] for i in exact} == {when}
+    assert registry(analysed, mission_id=DEMO)["pagination"]["total_items"] == len(every)
+    first = registry(analysed, page_size=10)["items"]
+    second = registry(analysed, page=2, page_size=10)["items"]
+    assert first + second == every[:20]
+
+
+@pytest.mark.parametrize("params", [
+    {"kind": "SESSION_OBSERVATION"}, {"kind": "EVERYTHING"}, {"page": 0}, {"page_size": 101},
+    {"q": ""}, {"q": "x" * 201}, {"location": "x" * 65}, {"mission_id": "bad id!"},
+    {"start_time": "2026-12-08T01:00:00", "end_time": "2026-12-08T00:00:00"},
+    {"start_time": "2026-12-08T00:00:00+05:30"}, {"start_time": "yesterday"},
+])
+def test_invalid_registry_queries_are_rejected(analysed: TestClient, params: dict[str, str]) -> None:
+    r = analysed.get(f"{API}/evidence", params=params)
+    assert r.status_code == 422, params
+    assert error_code(r) in ("VALIDATION_ERROR", "INVALID_TIME_RANGE")
+
+
+def test_registry_of_an_unknown_mission_is_404_not_an_empty_page(analysed: TestClient) -> None:
+    r = analysed.get(f"{API}/evidence", params={"mission_id": "NO-SUCH-MISSION"})
+    assert r.status_code == 404 and error_code(r) == "MISSION_NOT_FOUND"
+
+
 # ---------------------------------------------------------------- read-only
 def test_read_endpoints_write_nothing(analysed: TestClient, demo_db: str) -> None:
     before = digests(demo_db)
     frame_id = analysed.get(f"{API}/incidents/{I1}").json()["hits"][0]["frame_id"]
     for path in (f"/missions/{DEMO}/analysis", f"/missions/{DEMO}/incidents", f"/incidents/{I1}",
                  f"/incidents/{I1}/review", f"/missions/{DEMO}/events", f"/frames/{frame_id}/evidence",
-                 f"/evidence/{I1}", "/evidence/OBS-1", f"/evidence/{DEMO}-I009"):
+                 f"/evidence/{I1}", "/evidence/OBS-1", f"/evidence/{DEMO}-I009", "/evidence",
+                 f"/evidence?mission_id={DEMO}&q=gate&kind=FRAME&kind=RULE_HIT"):
         analysed.get(API + path)
     assert digests(demo_db) == before
 

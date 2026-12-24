@@ -27,9 +27,11 @@ from aegis.domain.evidence import (
     AuditEntry,
     DataSource,
     EventKind,
+    EvidenceEntry,
     EvidenceEvent,
     EvidenceKind,
     EvidenceScope,
+    FingerprintScope,
     PerceptionModality,
     Provenance,
 )
@@ -247,6 +249,17 @@ class IncidentListItem(IncidentResponse):
 
 class IncidentPage(PageResponse[IncidentListItem]):
     pass
+
+
+class FleetIncidentPage(PageResponse[IncidentListItem]):
+    """Incidents of every stored mission, read in one batched pass."""
+
+    mission_total: int = Field(description="Missions stored.")
+    missions_read: int = Field(description="Missions whose incidents were read: all of them unless "
+                                           "`missions_truncated`.")
+    missions_truncated: bool = Field(description="True when only the most recent missions were read "
+                                                 "(a fixed cap); the oldest missions' incidents are then "
+                                                 "missing from every page.")
 
 
 # ---------------------------------------------------------------- review (read-only)
@@ -486,3 +499,54 @@ class EvidenceItemResponse(BaseModel):
         return cls(evidence_id=i.evidence_id, kind=i.kind, scope=i.scope, mission_id=i.mission_id,
                    record=dict(i.record), refs=list(i.refs),
                    provenance=ProvenanceResponse.of(i.provenance) if i.provenance else None)
+
+
+# ---------------------------------------------------------------- registry
+PersistedKindName = Literal["MISSION", "FRAME", "TELEMETRY", "DETECTION", "RULE_HIT", "INCIDENT",
+                            "NOTIFICATION", "AUDIT"]
+
+
+class EvidenceEntryResponse(BaseModel):
+    """One stored record in the evidence registry. Resolve `evidence_id` for the full record."""
+
+    evidence_id: str
+    kind: EvidenceKind
+    scope: EvidenceScope = Field(description="Always PERSISTED: session IDs (OBS-n, INC-n) are never listed.")
+    mission_id: str | None
+    frame_id: str | None = Field(description="The frame the record is (FRAME) or belongs to (DETECTION, "
+                                             "RULE_HIT, NOTIFICATION). Null otherwise.")
+    incident_id: str | None = Field(
+        description="The incident the record is (INCIDENT), belongs to (RULE_HIT, NOTIFICATION) or reviews "
+                    "(AUDIT). Null otherwise; a rule hit merged into no incident has none.")
+    occurred_at: datetime | None = Field(description=f"{SITE_TIME} Null only for AUDIT (system time only).")
+    recorded_at: datetime | None = Field(
+        description=f"{SYSTEM_TIME} When the record was stored: creation for missions, frames and telemetry; "
+                    "the analysis time for detections, rule hits, incidents and notifications; the action "
+                    "time for review actions. Not a chain-of-custody event: AEGIS stores none.")
+    location: str | None
+    level: LevelName | None = Field(description=f"Rule hits, incidents and notifications only. {LEVEL}")
+    summary: str = Field(description="The record's own stored text (description, title, name, label or "
+                                     "review action), or a plain description of a telemetry record.")
+    source: DataSource | None
+    analysis_version: int | None = Field(description="The mission's stored analysis; null if never analysed.")
+    analysed_at: datetime | None = Field(description=f"{SYSTEM_TIME} When that analysis was stored.")
+    fingerprint_scope: FingerprintScope = Field(
+        description="Which stored fingerprint covers the record. ANALYSIS_INPUT: the mission analysis's "
+                    "evidence fingerprint covers records of this kind (mission, frames with correlation, all "
+                    "telemetry). ANALYSIS_OUTPUT: produced by that analysis; its inputs and settings are "
+                    "fingerprinted, the record itself is not. NOT_COVERED: no stored fingerprint covers it. "
+                    "A recorded fingerprint is NOT a verification: no endpoint re-computes or compares it.")
+
+    @classmethod
+    def of(cls, e: EvidenceEntry) -> EvidenceEntryResponse:
+        return cls(evidence_id=e.evidence_id, kind=e.kind, scope=EvidenceScope.PERSISTED,
+                   mission_id=e.mission_id, frame_id=e.frame_id, incident_id=e.incident_id,
+                   occurred_at=e.occurred_at,
+                   recorded_at=e.recorded_at, location=e.location,
+                   level=e.level,
+                   summary=e.summary, source=e.source, analysis_version=e.analysis_version,
+                   analysed_at=e.analysed_at, fingerprint_scope=e.fingerprint_scope)
+
+
+class EvidencePage(PageResponse[EvidenceEntryResponse]):
+    pass

@@ -90,6 +90,7 @@ def test_an_unexpected_error_is_500_with_only_a_request_id(failing: tuple[TestCl
                      "details": {"request_id": r.headers["X-Request-ID"]}}
     for leak in ("SELECT", "secret", "aegis.db", "sk-test", "Traceback", "RuntimeError"):
         assert leak not in r.text
+    assert SECRET_DETAIL not in caplog.text
     assert any(rec.levelname == "ERROR" and getattr(rec, "request_id", None) == r.headers["X-Request-ID"]
                for rec in caplog.records)                           # the operator can find it in the log
 

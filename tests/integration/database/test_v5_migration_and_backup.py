@@ -30,9 +30,9 @@ BACKUP_NAME = re.compile(r"^(?P<stem>.+)\.pre-v(?P<v>\d+)-\d{8}T\d{6}Z(-\d+)?\.b
 
 
 def downgrade_to_v4(path: str) -> None:
-    """Remove exactly what v5 added, leaving the file as v4 wrote it."""
+    """Remove what v5 and v6 added, leaving the file as v4 wrote it."""
     with closing(sqlite3.connect(path, isolation_level=None)) as c:
-        for table in V5_TABLES:
+        for table in ("analyst_investigations", *V5_TABLES):
             c.execute(f"DROP TABLE {table}")
         c.execute("DROP INDEX idx_analysed_frames_frame_telemetry")
         c.execute("ALTER TABLE mission_analyses DROP COLUMN perception_modality")
@@ -94,7 +94,7 @@ def v4(tmp_path) -> str:
 
 # ---- the upgrade keeps every row ---------------------------------------------
 
-def test_populated_v4_file_upgrades_to_v5_and_keeps_every_row(v4, tmp_path):
+def test_populated_v4_file_upgrades_to_latest_and_keeps_every_row(v4, tmp_path):
     before = digests(v4)
     populated = ("frames", "missions", "video_frames", "telemetry", "incident_reviews", "incident_notes",
                  "incident_audit", "mission_analyses", "rule_hits", "mission_incidents", "incident_evidence")
@@ -103,7 +103,7 @@ def test_populated_v4_file_upgrades_to_v5_and_keeps_every_row(v4, tmp_path):
 
     SQLiteDatabase(v4).close()
 
-    assert version(v4) == LATEST_VERSION == 5
+    assert version(v4) == LATEST_VERSION == 6
     after = digests(v4)
     changed = {t for t in before if before[t] != after[t]}
     assert changed == {"mission_analyses"}                       # only the added column differs
@@ -279,3 +279,20 @@ def test_a_basis_item_must_cite_its_own_frame(v5):
         v5.execute(insert, (hit, 4, "TELEMETRY", frame, None, None))
     with pytest.raises(sqlite3.IntegrityError):                          # ... and the frame's own one
         v5.execute(insert, (hit, 5, "TELEMETRY", frame, None, "AEGIS-DEMO-001-T000001"))
+
+def test_populated_v5_upgrade_preserves_rows_and_backups(v4, tmp_path):
+    with closing(sqlite3.connect(v4, isolation_level=None)) as conn:
+        initialise(conn, MIGRATIONS[:5])
+    assert version(v4) == 5
+    before = digests(v4)
+    SQLiteDatabase(v4).close()
+    SQLiteDatabase(v4).close()
+    assert version(v4) == 6
+    after = digests(v4)
+    assert after.pop("analyst_investigations")[0] == 0
+    assert after == before
+    (snapshot,) = [p for p in backups(tmp_path) if version(p) == 5]
+    assert digests(snapshot) == before
+    with closing(sqlite3.connect(v4)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()

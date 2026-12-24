@@ -79,7 +79,39 @@ class EvidenceRef(_Model):
     details: dict[str, Any] = Field(default_factory=dict)
 
 
+Verification = Literal["SUPPORTED", "PARTIALLY_SUPPORTED", "CONTRADICTED", "INCONCLUSIVE"]
+
+
+class Assertion(_Model):
+    statement: str
+    status: Verification
+    explanation: str
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
+class Claim(_Model):
+    deterministic_status: Verification | None = None
+    components: list[Assertion] = Field(default_factory=list)
+    review_required: bool = True
+    review_decision: str | None = None
+
+    claim_id: str
+    mission_id: str
+    statement: str
+    claimed_time: str | None
+    claimed_severity: Severity
+    sources: list[EvidenceRef]
+    incident_ids: list[str]
+    supporting_ids: list[str]
+    contradicting_ids: list[str]
+    conflict_fields: list[str]
+    status: Verification
+    explanation: str
+
+
 class Finding(_Model):
+    claim_id: str = ""
+    verification: Verification = "INCONCLUSIVE"
     title: str
     explanation: str  # model interpretation
     # Set from the stored incident or rule-hit level when the finding cites one; otherwise the
@@ -114,6 +146,8 @@ class ToolExecution(_Model):
 
 
 class AgentResponse(_Model):
+    claims: list[Claim] = Field(default_factory=list)
+    budget: dict[str, Any] = Field(default_factory=dict)
     mission_id: str
     question: str
     answer: str

@@ -15,6 +15,8 @@ The schema version is stored in ``PRAGMA user_version``:
   5  evidence provenance: ``incident_notifications`` (what was notified, written from
      which hit), ``rule_hit_basis`` (the detection, telemetry or history each hit was
      decided on), ``mission_analyses.perception_modality`` (what perception looked at)
+  6  stored investigations: ``analyst_investigations`` (each answer the AI analyst API
+     returned, with its conversation; model interpretation, never copied into evidence)
 
 Before an existing, non-empty database FILE is upgraded, a verified copy is written
 next to it (see ``backup.py``); if that copy cannot be made and verified, the upgrade
@@ -427,6 +429,39 @@ def _v5_evidence_provenance(db: sqlite3.Connection) -> None:
         db.execute(statement)
 
 
+# ---------------------------------------------------------------- version 6
+V6_ANALYST_INVESTIGATIONS = (
+    # One row per answered investigation: what the analyst API returned (COMPLETE or
+    # NO_VALID_ANSWER), written in the same request. A resumed investigation replaces its row.
+    # The response is model interpretation over stored evidence; it is never copied into the
+    # incident, review or evidence tables. ``asked_by`` is a role, never a key or fingerprint.
+    """CREATE TABLE analyst_investigations (
+        investigation_id  TEXT PRIMARY KEY CHECK (length(investigation_id) = 32),
+        mission_id        TEXT NOT NULL REFERENCES missions(mission_id) ON DELETE CASCADE,
+        conversation_id   TEXT NOT NULL CHECK (length(conversation_id) BETWEEN 1 AND 64),
+        question          TEXT NOT NULL CHECK (length(question) > 0),
+        status            TEXT NOT NULL CHECK (status IN ('COMPLETE', 'NO_VALID_ANSWER', 'INTERRUPTED')),
+        confidence_label  TEXT NOT NULL,
+        model             TEXT NOT NULL,
+        duration_ms       INTEGER NOT NULL CHECK (duration_ms >= 0),
+        asked_by          TEXT NOT NULL CHECK (asked_by IN ('operator', 'local')),
+        resumed           INTEGER NOT NULL DEFAULT 0 CHECK (resumed IN (0, 1)),
+        answered_at       TEXT NOT NULL,            -- UTC: when the API returned this answer
+        response_json     TEXT NOT NULL,            -- the validated AgentResponse, as returned
+        conversation_json TEXT NOT NULL             -- the conversation returned with it
+    )""",
+    "CREATE INDEX idx_analyst_investigations_answered ON analyst_investigations(answered_at)",
+    "CREATE INDEX idx_analyst_investigations_mission ON analyst_investigations(mission_id, answered_at)",
+    "CREATE INDEX idx_analyst_investigations_conversation "
+    "ON analyst_investigations(conversation_id, answered_at)",
+)
+
+
+def _v6_analyst_investigations(db: sqlite3.Connection) -> None:
+    for statement in V6_ANALYST_INVESTIGATIONS:
+        db.execute(statement)
+
+
 Migration = Callable[[sqlite3.Connection], None]
 
 # (version, step). Append only; never edit or reorder a released step.
@@ -436,6 +471,7 @@ MIGRATIONS: tuple[tuple[int, Migration], ...] = (
     (3, _v3_incident_review),
     (4, _v4_mission_analysis),
     (5, _v5_evidence_provenance),
+    (6, _v6_analyst_investigations),
 )
 LATEST_VERSION = MIGRATIONS[-1][0]
 
