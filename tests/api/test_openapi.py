@@ -34,11 +34,17 @@ ENDPOINTS = {
     ("GET", "/api/v1/missions/{mission_id}/analysis"),
     ("POST", "/api/v1/missions/{mission_id}/analysis"),
     ("GET", "/api/v1/missions/{mission_id}/incidents"),
+    # 2026-12-15 (approved, additive, read-only): every mission's incidents in one batched read
+    ("GET", "/api/v1/incidents"),
     ("GET", "/api/v1/incidents/{incident_id}"),
     ("GET", "/api/v1/incidents/{incident_id}/review"),
     ("GET", "/api/v1/missions/{mission_id}/events"),
     ("GET", "/api/v1/frames/{frame_id}/evidence"),
     ("GET", "/api/v1/evidence/{evidence_id}"),
+    # 2026-12-16 (approved, additive, read-only): the evidence registry
+    ("GET", "/api/v1/evidence"),
+    # 2026-12-16 (additive, read-only, G3): configuration and component status for System Operations
+    ("GET", "/api/v1/system/status"),
     # The AI analyst (operator key; without authentication only on a loopback-bound API)
     ("GET", "/api/v1/analyst/status"),
     ("POST", "/api/v1/missions/{mission_id}/analyst/questions"),

@@ -41,3 +41,46 @@ def test_mission_states_map_to_operational_words():
     assert running.status is MissionStatus.PROCESSING and mission_state(running) is ComponentState.RUNNING
     assert mission_state(running.complete(datetime(2026, 12, 8, 2, 0))) is ComponentState.COMPLETED
     assert mission_state(running.fail(datetime(2026, 12, 8, 2, 0), "lost link")) is ComponentState.FAILED
+
+
+# ---------------------------------------------------------------- analyst configuration (G3, 2026-12-16)
+def _settings(**kw):
+    from aegis.core.config import Settings
+    return Settings(**kw)
+
+
+def test_ollama_needs_no_key_and_has_no_fallback():
+    from aegis.application.system_status import CredentialState, analyst_configuration
+    a = analyst_configuration(_settings())
+    assert (a.provider, a.enabled, a.fallback) == ("ollama", True, None)
+    assert a.credential is CredentialState.OPTIONAL
+    assert analyst_configuration(_settings(ollama_api_key="k" * 20)).credential is CredentialState.SET
+
+
+def test_a_cloud_provider_reports_its_key_and_its_fallback_without_the_key():
+    from aegis.application.system_status import CredentialState, analyst_configuration
+    a = analyst_configuration(
+        _settings(llm_provider="groq", groq_api_key="gsk_" + "x" * 30, llm_fallback="gemini"))
+    assert (a.provider, a.model, a.credential) == ("groq", "openai/gpt-oss-20b", CredentialState.SET)
+    assert a.fallback is not None
+    assert (a.fallback.provider, a.fallback.credential) == ("gemini", CredentialState.NOT_SET)
+    assert "gsk_" not in repr(a)
+
+
+def test_no_fallback_when_it_is_off_or_names_the_primary():
+    from aegis.application.system_status import analyst_configuration
+    assert analyst_configuration(_settings(llm_provider="gemini", llm_fallback="none")).fallback is None
+    assert analyst_configuration(_settings(llm_provider="gemini", llm_fallback="gemini")).fallback is None
+
+
+def test_a_disabled_analyst_is_reported_as_disabled():
+    from aegis.application.system_status import analyst_configuration
+    a = analyst_configuration(_settings(llm_provider="none"))
+    assert (a.enabled, a.provider, a.fallback) == (False, "none", None)
+
+
+def test_declared_integrations_are_not_probes():
+    from aegis.application.system_status import DECLARED_INTEGRATIONS
+    assert {c.name for c in DECLARED_INTEGRATIONS} == {"Drone link", "Video / computer vision",
+                                                      "External alert delivery"}
+    assert all(not c.probed and c.state is ComponentState.OFFLINE for c in DECLARED_INTEGRATIONS)

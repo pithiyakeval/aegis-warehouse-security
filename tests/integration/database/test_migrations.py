@@ -1,4 +1,5 @@
 """Versioned schema migrations (PRAGMA user_version): upgrade, repeatability, safety."""
+
 import sqlite3
 import threading
 from contextlib import closing
@@ -22,8 +23,16 @@ from aegis.infrastructure.perception.keyword_reader import read_observation
 VIDEO_TABLES = {"missions", "video_frames", "telemetry", "frame_telemetry"}
 REVIEW_TABLES = {"incident_reviews", "incident_notes", "incident_audit"}
 # Tables added by v4 and later (mission security analysis and its provenance).
-ANALYSIS_TABLES = {"mission_analyses", "analysed_frames", "frame_detections", "rule_hits",
-                   "mission_incidents", "incident_evidence", *V5_TABLES}
+ANALYSIS_TABLES = {
+    "mission_analyses",
+    "analysed_frames",
+    "frame_detections",
+    "rule_hits",
+    "mission_incidents",
+    "incident_evidence",
+    "analyst_investigations",
+    *V5_TABLES,
+}
 V4_INDEXES = ("idx_vframes_frame_mission", "idx_telemetry_id_mission")
 
 # The schema the app wrote before Stage 3 (unversioned, user_version = 0).
@@ -46,8 +55,16 @@ INSERT INTO detections VALUES (1, 1, '2026-12-06T09:00:00', '2026-12-06', 'Gate 
 
 def drop_v4_objects(c: sqlite3.Connection) -> None:
     """Remove what schema v4 and later added, leaving a file exactly as v3 wrote it."""
-    for t in (*V5_TABLES, "incident_evidence", "rule_hits", "mission_incidents", "frame_detections",
-              "analysed_frames", "mission_analyses"):
+    for t in (
+        "analyst_investigations",
+        *V5_TABLES,
+        "incident_evidence",
+        "rule_hits",
+        "mission_incidents",
+        "frame_detections",
+        "analysed_frames",
+        "mission_analyses",
+    ):
         c.execute(f"DROP TABLE {t}")
     for index in V4_INDEXES:
         c.execute(f"DROP INDEX {index}")
@@ -67,7 +84,7 @@ def test_new_database_is_created_at_the_latest_version(tmp_path):
     path = tmp_path / "new.db"
     SQLiteDatabase(str(path)).close()
     assert version(path) == LATEST_VERSION
-    assert LATEST_VERSION == 5
+    assert LATEST_VERSION == 6
     assert tables(path) >= ANALYSIS_TABLES
     assert {"frames", "detections"} | VIDEO_TABLES | REVIEW_TABLES <= tables(path)
 
@@ -87,9 +104,17 @@ def test_pre_stage3_database_is_upgraded_and_keeps_its_data(tmp_path):
 
     # the existing event memory still works on the upgraded file and remembers the old visit
     mem = SQLiteObservationRepository(str(path))
-    (s,) = mem.save(read_observation(Observation(
-        timestamp=datetime(2026, 12, 6, 14, 0), drone_location="Gate B", altitude_m=20, battery_pct=80,
-        camera_text="A blue truck entering the warehouse")))
+    (s,) = mem.save(
+        read_observation(
+            Observation(
+                timestamp=datetime(2026, 12, 6, 14, 0),
+                drone_location="Gate B",
+                altitude_m=20,
+                battery_pct=80,
+                camera_text="A blue truck entering the warehouse",
+            )
+        )
+    )
     assert s.visit_no == 2 and s.previously_seen == datetime(2026, 12, 6, 9, 0)
     mem.close()
 
@@ -121,9 +146,9 @@ def test_failed_migration_rolls_back_completely(tmp_path):
 
     with pytest.raises(RuntimeError, match="disk full"):
         initialise(db, (*MIGRATIONS, (LATEST_VERSION + 1, broken_step)))
-    assert schema_version(db) == 0                           # all-or-nothing: not even v1-v4
+    assert schema_version(db) == 0  # all-or-nothing: not even v1-v4
     assert "half_done" not in tables(path) and "missions" not in tables(path)
-    initialise(db)                                           # the real migrations still apply cleanly
+    initialise(db)  # the real migrations still apply cleanly
     assert schema_version(db) == LATEST_VERSION
     db.close()
 
@@ -135,7 +160,7 @@ def test_concurrent_first_opens_migrate_once(tmp_path):
     def open_it():
         try:
             SQLiteDatabase(path).close()
-        except BaseException as exc:                         # pragma: no cover - reported below
+        except BaseException as exc:  # pragma: no cover - reported below
             errors.append(exc)
 
     threads = [threading.Thread(target=open_it) for _ in range(8)]
@@ -160,11 +185,11 @@ def test_version_2_database_with_missions_upgrades_and_keeps_them(tmp_path):
     with closing(sqlite3.connect(path, isolation_level=None)) as c:
         initialise(c, MIGRATIONS[:2])
         assert schema_version(c) == 2
-    store = build_video_intelligence(database_path=path)       # opens and migrates
+    store = build_video_intelligence(database_path=path)  # opens and migrates
     store.load_demo_mission()
     store.close()
     with closing(sqlite3.connect(path, isolation_level=None)) as c:
-        c.execute("PRAGMA user_version = 2")                   # simulate: missions written under v2
+        c.execute("PRAGMA user_version = 2")  # simulate: missions written under v2
         drop_v4_objects(c)
         for t in sorted(REVIEW_TABLES):
             c.execute(f"DROP TABLE {t}")
@@ -178,8 +203,10 @@ def test_review_audit_trail_is_append_only(tmp_path):
     path = str(tmp_path / "audit.db")
     SQLiteDatabase(path).close()
     with closing(sqlite3.connect(path, isolation_level=None)) as c:
-        c.execute("INSERT INTO incident_audit(incident_reference, action, actor, detail, created_at)"
-                  " VALUES ('k@t', 'NOTE_ADDED', 'a', 'd', 'now')")
+        c.execute(
+            "INSERT INTO incident_audit(incident_reference, action, actor, detail, created_at)"
+            " VALUES ('k@t', 'NOTE_ADDED', 'a', 'd', 'now')"
+        )
         with pytest.raises(sqlite3.DatabaseError, match="append-only"):
             c.execute("UPDATE incident_audit SET detail = 'changed'")
         with pytest.raises(sqlite3.DatabaseError, match="append-only"):
@@ -220,16 +247,20 @@ def contents(path) -> dict[str, list[tuple]]:
     """Every row of every pre-v4 table (including sqlite_sequence), in a stable order."""
     with closing(sqlite3.connect(path)) as c:
         names = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        return {n: sorted(c.execute(f"SELECT * FROM {n}").fetchall(), key=repr)
-                for n in names if n not in ANALYSIS_TABLES}
+        return {
+            n: sorted(c.execute(f"SELECT * FROM {n}").fetchall(), key=repr)
+            for n in names
+            if n not in ANALYSIS_TABLES
+        }
 
 
 def definitions(path) -> set[tuple[str, str, str]]:
     """Every schema object (type, name, SQL) that existed before v4."""
     with closing(sqlite3.connect(path)) as c:
         rows = c.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall()
-        return {(t, n, s or "") for t, n, table, s in rows
-                if table not in ANALYSIS_TABLES and n not in V4_INDEXES}
+        return {
+            (t, n, s or "") for t, n, table, s in rows if table not in ANALYSIS_TABLES and n not in V4_INDEXES
+        }
 
 
 def names(path, kind: str) -> set[str]:
@@ -248,8 +279,8 @@ def test_populated_v3_database_upgrades_to_v4_and_keeps_every_row(tmp_path):
 
     assert version(path) == LATEST_VERSION
     assert tables(path) >= ANALYSIS_TABLES and set(V4_INDEXES) <= names(path, "index")
-    assert contents(path) == before                      # reviews, notes, audit, legacy rows: all kept
-    assert definitions(path) == schema_before            # no older table, index or trigger changed
+    assert contents(path) == before  # reviews, notes, audit, legacy rows: all kept
+    assert definitions(path) == schema_before  # no older table, index or trigger changed
     with closing(sqlite3.connect(path)) as c:
         assert c.execute("PRAGMA foreign_key_check").fetchall() == []
 
@@ -261,8 +292,8 @@ def test_failed_v4_migration_leaves_the_database_at_v3_unchanged(tmp_path):
     real_v4 = MIGRATIONS[3][1]
 
     def v4_then_fail(conn):
-        real_v4(conn)                                    # everything v4 does ...
-        raise RuntimeError("disk full")                  # ... then a failure before the version bump
+        real_v4(conn)  # everything v4 does ...
+        raise RuntimeError("disk full")  # ... then a failure before the version bump
 
     db = sqlite3.connect(path, isolation_level=None)
     with pytest.raises(RuntimeError, match="disk full"):
@@ -271,7 +302,7 @@ def test_failed_v4_migration_leaves_the_database_at_v3_unchanged(tmp_path):
     assert version(path) == 3
     assert not ANALYSIS_TABLES & tables(path) and not set(V4_INDEXES) & names(path, "index")
     assert contents(path) == before and definitions(path) == schema_before
-    SQLiteDatabase(path).close()                         # the real migration still applies afterwards
+    SQLiteDatabase(path).close()  # the real migration still applies afterwards
     assert version(path) == LATEST_VERSION and contents(path) == before
 
 
@@ -282,7 +313,7 @@ def test_duplicate_keys_refuse_the_v4_upgrade_without_changing_anything(tmp_path
     with closing(sqlite3.connect(path, isolation_level=None)) as c:
         initialise(c, MIGRATIONS[:3])
         c.execute(f"DROP TABLE {table}")
-        c.execute(f"CREATE TABLE {table} ({key} TEXT, mission_id TEXT)")      # no primary key any more
+        c.execute(f"CREATE TABLE {table} ({key} TEXT, mission_id TEXT)")  # no primary key any more
         c.executemany(f"INSERT INTO {table} VALUES (?, ?)", [("M-X000001", "M")] * 2)
     with pytest.raises(DatabaseSchemaError, match=f"{table} has duplicate"):
         SQLiteDatabase(path)

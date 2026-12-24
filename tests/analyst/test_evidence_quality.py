@@ -312,3 +312,27 @@ def test_every_origin_is_labelled(make_agent: Any, kit: Any) -> None:
     }
     payload = json.loads(r.model_dump_json())
     assert payload["generated_by"].startswith("language model (interpretation)")
+
+
+@pytest.mark.parametrize("repair", [True, False])
+def test_prose_is_never_a_citation(make_agent, kit, repair):
+    prose = kit.answer([], answer=f"See {I_VAN}")
+    response = ask(
+        make_agent, kit, [[("get_incident_details", {"incident_id": I_VAN})]],
+        [prose, kit.answer([finding([I_VAN])]) if repair else prose],
+    )
+    assert I_VAN in {ref.evidence_id for ref in response.retrieved_evidence}
+    assert response.evidence_ids == ([I_VAN] if repair else [])
+    assert len([c for c in response.model_calls if c.stage == "final answer"]) == 2
+
+
+def test_retrieved_but_unresolvable_is_not_validated(make_agent, kit, monkeypatch):
+    agent, _ = make_agent(
+        [[("get_incident_details", {"incident_id": I_VAN})]],
+        kit.answer([finding([I_VAN])]),
+    )
+    monkeypatch.setattr(type(agent._tools), "exists", lambda *args: False)
+    response, _ = agent.ask(DEMO, "What happened?")
+    assert I_VAN in {ref.evidence_id for ref in response.retrieved_evidence}
+    assert I_VAN in response.removed_citations
+    assert not response.evidence_ids

@@ -153,7 +153,7 @@ def test_an_answer_without_investigation_is_flagged(make_agent: Any, kit: Any) -
 
 
 def test_rounds_are_bounded(make_agent: Any, kit: Any) -> None:
-    endless = [[("search_incidents", {})]] * 10
+    endless: list[list[tuple[str, dict[str, Any]]]] = [[("search_incidents", {})]] * 10
     agent, model = make_agent(endless, kit.answer([]))
     r, _ = agent.ask(DEMO, "Keep looking")
     assert r.rounds == MAX_ROUNDS == 4
@@ -229,7 +229,7 @@ def test_an_unavailable_model_fails_loudly(tools: Any) -> None:
             raise AssertionError
 
     with pytest.raises(LLMUnavailableError, match="not reachable"):
-        InvestigationAgent(Down(), tools).ask(DEMO, "What happened?")  # type: ignore[arg-type]
+        InvestigationAgent(Down(), tools).ask(DEMO, "What happened?")
 
 
 @pytest.mark.parametrize(
