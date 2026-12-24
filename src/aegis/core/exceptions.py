@@ -4,6 +4,7 @@ Callers can catch ``AegisError`` for "anything AEGIS refused to do" and the
 subclasses for specific, user-explainable failures. Messages are safe to show
 to an operator: they never contain secrets or stack traces.
 """
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -96,6 +97,16 @@ class LLMTemporarilyUnavailableError(LLMUnavailableError):
         self.rate_limited = rate_limited  # True: a rate limit or quota (HTTP 429/413); False: an outage
 
 
+class LLMTimeoutError(LLMTemporarilyUnavailableError):
+    """The model did not answer within ``AEGIS_LLM_TIMEOUT_SECONDS``. Temporary, never a
+    configuration problem: the endpoint and model were found, the reply was too slow. Kept as
+    its own type so callers can say so instead of reporting a missing model or a rejected key."""
+
+    def __init__(self, message: str, *, phase: str = "provider_transport", **kwargs: Any) -> None:
+        super().__init__(message, **kwargs)
+        self.phase = phase
+
+
 class InvestigationInterruptedError(LLMTemporarilyUnavailableError):
     """No language model was available part-way through an investigation that had already
     retrieved evidence. The work is not discarded: ``partial`` is the investigation so far (tool
@@ -123,6 +134,11 @@ class InvestigationInterruptedError(LLMTemporarilyUnavailableError):
 class InvestigationNotFoundError(AegisError):
     """No saved investigation has this ID for this mission (never saved, expired, already
     resumed, or the process restarted). Ask the question again."""
+
+
+class StoredInvestigationNotFoundError(InvestigationNotFoundError):
+    """No stored (answered) investigation has this ID. Same HTTP mapping (404
+    ``INVESTIGATION_NOT_FOUND``) as an investigation that is no longer kept for resumption."""
 
 
 class LLMResponseError(AegisError):
@@ -176,6 +192,4 @@ class ObservationOutOfOrderError(InvalidObservationError):
     def __init__(self, timestamp: datetime, last_timestamp: datetime) -> None:
         self.timestamp = timestamp
         self.last_timestamp = last_timestamp
-        super().__init__(
-            f"Frames must arrive in time order. Last frame was {last_timestamp:%d %b %H:%M}."
-        )
+        super().__init__(f"Frames must arrive in time order. Last frame was {last_timestamp:%d %b %H:%M}.")

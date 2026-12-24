@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 
 from aegis.application.video import IngestOutcome
 from aegis.application.video_queries import MissionQueries
 from aegis.core.exceptions import MissionNotFoundError
 from aegis.interfaces.api.dependencies import IngestionDep, QueriesDep
+from aegis.interfaces.api.identity import check_owner, scope
 from aegis.interfaces.api.schemas.common import MissionIdPath, PageParams, errors, page_meta, page_params
 from aegis.interfaces.api.schemas.missions import (
     MissionComplete,
@@ -31,9 +32,10 @@ def _detail(queries: MissionQueries, mission_id: str) -> MissionDetail:
 
 
 @router.get("/missions", response_model=MissionPage, summary="List missions", responses=errors(422, 503))
-def list_missions(queries: QueriesDep, paging: Annotated[PageParams, Depends(page_params)]) -> MissionPage:
+def list_missions(request: Request, queries: QueriesDep,
+                  paging: Annotated[PageParams, Depends(page_params)]) -> MissionPage:
     """Missions, most recently started first (missions not started yet come last)."""
-    page = queries.list_missions(limit=paging.page_size, offset=paging.offset)
+    page = queries.list_missions(allowed=scope(request), limit=paging.page_size, offset=paging.offset)
     return MissionPage(items=[MissionResponse.from_domain(m) for m in page.items],
                        pagination=page_meta(paging, page))
 
@@ -44,9 +46,10 @@ def list_missions(queries: QueriesDep, paging: Annotated[PageParams, Depends(pag
                        "description": "Identical mission already exists (safe retry)"},
                  **errors(409, 422, 503)})
 def create_mission(body: MissionCreate, ingestion: IngestionDep, queries: QueriesDep,
-                   response: Response) -> MissionDetail:
+                   response: Response, request: Request) -> MissionDetail:
     """Creates a mission in status CREATED. Idempotent: sending the same mission again returns 200 and
     changes nothing; the same ID with different details is a 409 `CONFLICTING_RECORD`."""
+    check_owner(request, body.mission_id)
     result = ingestion.create_mission(body.to_domain())
     if result.outcome is IngestOutcome.DUPLICATE:
         response.status_code = status.HTTP_200_OK

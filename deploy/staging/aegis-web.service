@@ -1,0 +1,27 @@
+[Unit]
+Description=AEGIS staging web
+After=network-online.target aegis-api.service
+Wants=network-online.target aegis-api.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=aegis-web
+WorkingDirectory=/srv/aegis/current
+LoadCredential=config:/etc/aegis/current/web.json
+ExecStart=/srv/aegis/current/.venv/bin/python -I -m aegis.interfaces.api.staging web
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=135
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+LimitCORE=0
+InaccessiblePaths=/srv/aegis/state
+ReadWritePaths=/srv/aegis/current/web/.next/cache
+
+[Install]
+WantedBy=multi-user.target

@@ -22,12 +22,16 @@ from aegis.core.exceptions import DataIntegrityError
 from aegis.core.pagination import DEFAULT_PAGE_SIZE, Page, check_page
 from aegis.domain.evidence import (
     EVENT_RANK,
+    KIND_RANK,
+    PERSISTED_KINDS,
     AuditEntry,
     DataSource,
     EventKind,
     EventQuery,
+    EvidenceEntry,
     EvidenceEvent,
     EvidenceKind,
+    EvidenceQuery,
     PerceptionModality,
     Provenance,
     audit_id_for,
@@ -53,6 +57,7 @@ from aegis.infrastructure.database.sqlite.analysis_repository import (
     notification_fields,
 )
 from aegis.infrastructure.database.sqlite.database import SQLiteDatabase
+from aegis.infrastructure.database.sqlite.video_repositories import _like_pattern
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -161,6 +166,66 @@ _EVENT_BRANCHES: dict[EventKind, str] = {
                'Review: ' || a.action || ' by ' || a.actor || ' (' || a.detail || ')'
         FROM incident_audit a
         WHERE a.incident_reference IN (SELECT incident_id FROM mission_incidents WHERE mission_id = :m)""",
+}
+
+# The evidence registry: one SELECT per persisted kind; every branch yields the same columns:
+#   evidence_id, kind, mission_id, frame_id, incident_id, occurred_at, recorded_at, location,
+#   level, summary, rank
+# {MISSION} is replaced by the branch's mission filter (or 1=1). Derived kinds exist only with a
+# stored analysis, whose time is their recorded_at.
+_ENTRY_BRANCHES: dict[EvidenceKind, tuple[str, str]] = {
+    EvidenceKind.MISSION: ("m.mission_id", f"""
+        SELECT m.mission_id, 'MISSION', m.mission_id, NULL, NULL, m.started_at, m.created_at, NULL, NULL,
+               m.mission_name, {KIND_RANK[EvidenceKind.MISSION]}
+        FROM missions m WHERE {{MISSION}}"""),
+    EvidenceKind.FRAME: ("f.mission_id", f"""
+        SELECT f.frame_id, 'FRAME', f.mission_id, f.frame_id, NULL, f.timestamp, f.created_at, f.location_id,
+               NULL, f.description, {KIND_RANK[EvidenceKind.FRAME]}
+        FROM video_frames f WHERE {{MISSION}}"""),
+    EvidenceKind.TELEMETRY: ("t.mission_id", f"""
+        SELECT t.telemetry_id, 'TELEMETRY', t.mission_id, NULL, NULL, t.timestamp, t.created_at,
+               t.location_id,
+               NULL, 'Telemetry record ' || t.sequence || ' from ' || t.drone_id,
+               {KIND_RANK[EvidenceKind.TELEMETRY]}
+        FROM telemetry t WHERE {{MISSION}}"""),
+    EvidenceKind.DETECTION: ("af.mission_id", f"""
+        SELECT d.frame_id || '-D' || printf('%02d', d.ordinal), 'DETECTION', af.mission_id, d.frame_id, NULL,
+               af.timestamp, ma.analysed_at, af.location_id, NULL,
+               'Detected ' || TRIM(COALESCE(d.colour || ' ', '') || d.label) || ' (' || d.object_type
+               || CASE WHEN d.unidentified THEN ', unidentified' ELSE '' END || ') in the frame text',
+               {KIND_RANK[EvidenceKind.DETECTION]}
+        FROM frame_detections d
+        JOIN analysed_frames af ON af.frame_id = d.frame_id
+        JOIN mission_analyses ma ON ma.mission_id = af.mission_id
+        WHERE {{MISSION}}"""),
+    EvidenceKind.RULE_HIT: ("h.mission_id", f"""
+        SELECT h.hit_id, 'RULE_HIT', h.mission_id, h.frame_id, ie.incident_id, h.timestamp,
+               ma.analysed_at, h.location, h.level,
+               'Rule ' || h.rule_id || ': ' || h.title, {KIND_RANK[EvidenceKind.RULE_HIT]}
+        FROM rule_hits h
+        JOIN mission_analyses ma ON ma.mission_id = h.mission_id
+        LEFT JOIN incident_evidence ie ON ie.hit_id = h.hit_id
+        WHERE {{MISSION}}"""),
+    EvidenceKind.INCIDENT: ("i.mission_id", f"""
+        SELECT i.incident_id, 'INCIDENT', i.mission_id, NULL, i.incident_id, i.opened_at, ma.analysed_at,
+               i.location, i.level, i.title, {KIND_RANK[EvidenceKind.INCIDENT]}
+        FROM mission_incidents i JOIN mission_analyses ma ON ma.mission_id = i.mission_id
+        WHERE {{MISSION}}"""),
+    EvidenceKind.NOTIFICATION: ("n.mission_id", f"""
+        SELECT n.notification_id, 'NOTIFICATION', n.mission_id, n.frame_id, n.incident_id, n.timestamp,
+               ma.analysed_at, h.location, n.level, n.kind || ' notification: ' || n.title,
+               {KIND_RANK[EvidenceKind.NOTIFICATION]}
+        FROM incident_notifications n
+        JOIN mission_analyses ma ON ma.mission_id = n.mission_id
+        LEFT JOIN rule_hits h ON h.hit_id = n.hit_id
+        WHERE {{MISSION}}"""),
+    # review actions on mission incidents (a dashboard-session incident is not mission evidence)
+    EvidenceKind.AUDIT: ("i.mission_id", f"""
+        SELECT 'AUD-' || a.id, 'AUDIT', i.mission_id, NULL, a.incident_reference, NULL, a.created_at, NULL,
+               NULL, 'Review: ' || a.action || ' by ' || a.actor || ' (' || a.detail || ')',
+               {KIND_RANK[EvidenceKind.AUDIT]}
+        FROM incident_audit a JOIN mission_incidents i ON i.incident_id = a.incident_reference
+        WHERE {{MISSION}}"""),
 }
 
 _ANALYSIS_KINDS = frozenset({EventKind.DETECTION, EventKind.RULE_HIT, EventKind.INCIDENT_OPENED,
@@ -461,3 +526,70 @@ class SQLiteEvidenceRepository:
             "recorded_at": recorded, "sequence": int(r["seq"] or 0), "mission_id": mission_id,
             "subject_id": r["subject_id"], "refs": refs, "summary": r["summary"], "provenance": chosen},
             f"event {kind.value}:{r['subject_id']}")
+
+    # ------------------------------------------------------------------ the evidence registry
+    def entries(self, query: EvidenceQuery, limit: int = DEFAULT_PAGE_SIZE,
+                offset: int = 0) -> Page[EvidenceEntry]:
+        """Stored records of every persisted kind matching `query`: one UNION ALL query, filtered,
+        counted and paged in SQL. Most recent site-local time first; records with only a system
+        time (review actions) last, most recent first; ties cause before effect, then by ID."""
+        check_page(limit, offset)
+        kinds = [k for k in PERSISTED_KINDS if query.kinds is None or k in query.kinds]
+        args: dict[str, Any] = {}
+        branches = []
+        for kind in kinds:
+            column, sql = _ENTRY_BRANCHES[kind]
+            branches.append(sql.replace("{MISSION}", f"{column} = :mission" if query.mission_id else "1=1"))
+        if query.mission_id:
+            args["mission"] = query.mission_id
+        where: list[str] = []
+        if query.allowed_missions is not None:
+            names = []
+            for index, mid in enumerate(sorted(query.allowed_missions)):
+                name = f"grant_{index}"
+                names.append(":" + name)
+                args[name] = mid
+            where.append("e.mission_id IN (" + ",".join(names) + ")" if names else "0")
+        if query.text and query.text.strip():
+            where.append("(e.evidence_id LIKE :text ESCAPE '\\' OR e.summary LIKE :text ESCAPE '\\')")
+            args["text"] = _like_pattern(query.text.strip())
+        if query.location:
+            where.append("e.location = :location")
+            args["location"] = query.location
+        if query.start is not None:
+            where.append("e.occurred_at >= :start")
+            args["start"] = query.start.isoformat(timespec="microseconds")
+        if query.end is not None:
+            where.append("e.occurred_at <= :end")
+            args["end"] = query.end.isoformat(timespec="microseconds")
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        registry = (
+            "WITH e(evidence_id, kind, mission_id, frame_id, incident_id, occurred_at, recorded_at, location,"
+            f" level, summary, rank) AS ({' UNION ALL '.join(branches)}) SELECT e.* FROM e {clause}")
+        total = int(self._db.scalar(f"SELECT COUNT(*) FROM ({registry})", args))
+        rows = self._db.query(
+            f"SELECT r.*, ms.simulated, ma.analysis_version, ma.analysed_at AS mission_analysed_at"
+            f" FROM ({registry}) r"
+            " LEFT JOIN missions ms ON ms.mission_id = r.mission_id"
+            " LEFT JOIN mission_analyses ma ON ma.mission_id = r.mission_id"
+            " ORDER BY r.occurred_at IS NULL, r.occurred_at DESC, r.rank, r.recorded_at DESC,"
+            " length(r.evidence_id), r.evidence_id LIMIT :limit OFFSET :offset",
+            args | {"limit": limit, "offset": offset})
+        return Page(tuple(self._entry(r) for r in rows), total, limit, offset)
+
+    @staticmethod
+    def _entry(r: sqlite3.Row) -> EvidenceEntry:
+        def system(value: Any) -> datetime | None:
+            return datetime.fromisoformat(value) if value else None
+
+        simulated = r["simulated"]
+        return _build(EvidenceEntry, {
+            "evidence_id": r["evidence_id"], "kind": r["kind"], "mission_id": r["mission_id"],
+            "frame_id": r["frame_id"], "incident_id": r["incident_id"],
+            "occurred_at": datetime.fromisoformat(r["occurred_at"]) if r["occurred_at"] else None,
+            "recorded_at": system(r["recorded_at"]), "location": r["location"], "level": r["level"],
+            "summary": r["summary"],
+            "source": (None if simulated is None
+                       else DataSource.SIMULATED if simulated else DataSource.RECORDED),
+            "analysis_version": r["analysis_version"], "analysed_at": system(r["mission_analysed_at"])},
+            f"evidence entry {r['evidence_id']}")

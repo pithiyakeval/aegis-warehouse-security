@@ -5,7 +5,20 @@ declared ones are facts about this build and are labelled as such by the UI.
 """
 from __future__ import annotations
 
-from aegis.application.system_status import ComponentState, ComponentStatus, declared, probe
+from aegis.application.system_status import (
+    ALERT_DELIVERY as ALERT_DELIVERY,
+)
+from aegis.application.system_status import (
+    DRONE_LINK as DRONE_LINK,
+)
+from aegis.application.system_status import (
+    VISION as VISION,
+)
+from aegis.application.system_status import (
+    ComponentState,
+    ComponentStatus,
+    probe,
+)
 from aegis.domain.llm import ModelStatus
 from aegis.interfaces.dashboard.context import DashboardContext
 from aegis.interfaces.dashboard.formatting import ts_short
@@ -58,12 +71,6 @@ def simulation_review_status() -> ComponentStatus:
     return probe("Simulation reviews (this session)", check)
 
 
-DRONE_LINK = declared("Drone link", ComponentState.OFFLINE,
-                      "No drone telemetry or control connection exists in this build.")
-VISION = declared("Video / computer vision", ComponentState.OFFLINE,
-                  "Frames are stored text descriptions. No video decoder or vision model is connected.")
-
-
 PROVIDER_LABEL = {"ollama": "Ollama", "groq": "Groq", "gemini": "Gemini", "none": "none"}
 KEY_ENV = {"groq": "GROQ_API_KEY", "gemini": "GEMINI_API_KEY"}
 
@@ -114,8 +121,6 @@ def llm_chip() -> tuple[str, str]:
         return f"LLM · {s.model}", (f"{provider_label(s.provider)}: connected to {s.endpoint}; used only by the "
                                     f"AI analyst. {extra}").strip()
     return "LLM · UNAVAILABLE", s.detail
-ALERT_DELIVERY = declared("External alert delivery", ComponentState.OFFLINE,
-                          "Notifications are recorded in the dashboard only; no SMS, e-mail or pager is sent.")
 
 
 def platform_status(ctx: DashboardContext) -> list[ComponentStatus]:

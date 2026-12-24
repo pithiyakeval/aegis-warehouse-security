@@ -44,8 +44,10 @@ from aegis.domain.evidence import (
     AuditEntry,
     DataSource,
     EventQuery,
+    EvidenceEntry,
     EvidenceEvent,
     EvidenceKind,
+    EvidenceQuery,
     EvidenceRef,
     EvidenceScope,
     PerceptionModality,
@@ -297,7 +299,8 @@ class EvidenceService:
                                          review_status=review.status if review else ReviewStatus.NEW))
         return Page(tuple(items), page.total, page.limit, page.offset)
 
-    def fleet_incidents(self, max_missions: int = MAX_FLEET_MISSIONS) -> FleetIncidents:
+    def fleet_incidents(self, max_missions: int = MAX_FLEET_MISSIONS, *,
+                        allowed: frozenset[str] | None = None) -> FleetIncidents:
         """Every stored mission with its analysis header and incidents (each with its review status).
 
         Batched: the missions (two statements per 1,000), then the incidents, their evidence hit
@@ -310,7 +313,9 @@ class EvidenceService:
         missions: list[VideoMission] = []
         total = 0
         while len(missions) < max_missions:
-            page = self._missions.list_page(min(MAX_PAGE_SIZE, max_missions - len(missions)), len(missions))
+            size = min(MAX_PAGE_SIZE, max_missions - len(missions))
+            page = (self._missions.list_page(size, len(missions)) if allowed is None
+                    else self._missions.list_page(size, len(missions), allowed=allowed))
             missions.extend(page.items)
             total = page.total
             if not page.has_more or not page.items:
@@ -337,6 +342,19 @@ class EvidenceService:
                offset: int = 0) -> Page[EvidenceEvent]:
         self._mission(mission_id)
         return self._evidence.events(mission_id, query or EventQuery(), limit=limit, offset=offset)
+
+    # ------------------------------------------------------------------ the evidence registry
+    def list_evidence(self, query: EvidenceQuery | None = None, *, limit: int = DEFAULT_PAGE_SIZE,
+                      offset: int = 0) -> Page[EvidenceEntry]:
+        """Stored evidence of every persisted kind, filtered and paged by the repository.
+
+        MissionNotFoundError when the query names a mission that is not stored (an empty page
+        would hide a wrong ID). Read-only.
+        """
+        query = query or EvidenceQuery()
+        if query.mission_id is not None:
+            self._mission(query.mission_id)
+        return self._evidence.entries(query, limit=limit, offset=offset)
 
     # ------------------------------------------------------------------ frames
     def _frame_records(self, frame_ids: list[str]) -> list[FrameRecord]:
@@ -427,6 +445,10 @@ class EvidenceService:
         payload = unsigned.model_dump(mode="json", exclude={"fingerprint"})
         fingerprint = hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
         return unsigned.model_copy(update={"fingerprint": fingerprint})
+
+    def incident_mission(self, incident_id: str) -> str | None:
+        incident = self._evidence.incident(incident_id)
+        return incident.mission_id if incident else None
 
     def incident_review(self, incident_id: str) -> ReviewView:
         """The human review of a stored incident: status, notes and audit trail (read-only)."""

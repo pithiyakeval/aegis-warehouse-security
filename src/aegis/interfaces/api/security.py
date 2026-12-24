@@ -4,15 +4,14 @@ Authentication: ``Authorization: Bearer <key>``. ``AEGIS_API_KEY`` is the OPERAT
 operation); the optional ``AEGIS_API_READ_KEY`` may only read (GET/HEAD). Keys are compared in
 constant time and never logged; logs and rate-limit buckets use a short SHA-256 fingerprint.
 
-Without ``AEGIS_API_KEY`` the API is unauthenticated. That is allowed only for a loopback-bound
-API in development: ``create_app`` refuses AEGIS_ENV=production on a non-loopback host without a
-key, and the write/analyst routes stay localhost-only (D8) whenever there is no key.
+The deployed API denies protected routes without both credentials. Only isolated embedded
+development fixtures retain the single-tenant API behavior.
 
 Health and liveness (``/api/v1/health``, ``/api/v1/health/live``) are always public: a platform
 health check carries no credentials, and they reveal nothing but up/down.
 
-Authorization is per role, not per mission: AEGIS is single-tenant, so a valid key may read
-every mission. Mission scoping inside an investigation is enforced by the analyst tools.
+Individual authentication is required in addition to service keys. The global route dependency
+checks method, mission grants and ownership before model or store dependencies run.
 
 Rate limits (enforced when authentication is enabled): a sliding 60-second window per key
 fingerprint, a lower one for analyst questions, and one per client address for failed
@@ -34,8 +33,9 @@ from typing import Literal
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
+from aegis.core.analyst_diagnostics import event
 from aegis.core.config import Settings
-from aegis.interfaces.api.errors import REQUEST_ID_HEADER, error_body
+from aegis.interfaces.api.errors import REQUEST_ID_HEADER, error_body, unexpected_error
 
 Role = Literal["operator", "reader"]
 READ_METHODS = frozenset({"GET", "HEAD"})
@@ -146,7 +146,11 @@ def security_middleware(
     production = settings.environment == "production"
 
     async def middleware(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-        response = await _guarded(request, call_next)
+        try:
+            response = await _guarded(request, call_next)
+        except Exception as exc:
+            # Do not propagate pre-response exceptions to ASGI traceback logging.
+            response = await unexpected_error(request, exc)
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
         if not request.url.path.startswith(DOC_PATHS):
@@ -159,20 +163,33 @@ def security_middleware(
     async def _guarded(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         path = request.url.path
         request.state.principal = None
+        request.state.user = None
         if (
-            not keys.enabled
+            (not keys.enabled and request.app.state.isolated_demo)
             or request.method == "OPTIONS"  # CORS preflight carries no credentials
             or path in PUBLIC_PATHS
             or not path.startswith("/api/")
         ):
             return await call_next(request)
         principal = keys.authenticate(request.headers.get("Authorization"))
+        if not request.app.state.isolated_demo:
+            directory = request.app.state.directory
+            values = request.headers.getlist("x-aegis-identity")
+            user = directory.authenticate(values[0]) if directory and len(values) == 1 else None
+            if user is None or len(request.headers.getlist("authorization")) != 1:
+                principal = None
+            else:
+                request.state.user = user
         if principal is None:
             client = request.client.host if request.client else "unknown"
             wait = limiter.check("auth-failure", client, FAILED_AUTH_PER_MINUTE)
             if wait is not None:
+                event("request_rate_limited", request_id=request.state.request_id, bucket="auth-failure")
                 return _deny(request, 429, "RATE_LIMITED", "Too many failed authentication attempts.", wait)
-            return _deny(request, 401, "UNAUTHORIZED", "A valid API key is required (Authorization: Bearer).")
+            message = "Authentication required."
+            if request.app.state.isolated_demo:
+                message = "A valid API key is required (Authorization: Bearer)."
+            return _deny(request, 401, "UNAUTHORIZED", message)
         if principal.role == "reader" and request.method not in READ_METHODS:
             return _deny(
                 request,
@@ -180,10 +197,14 @@ def security_middleware(
                 "FORBIDDEN",
                 "This API key may only read; this operation needs the operator key.",
             )
-        wait = limiter.check("requests", principal.key_id, settings.api_rate_limit_per_minute)
+        bucket = "requests"
+        wait = limiter.check(bucket, principal.key_id, settings.api_rate_limit_per_minute)
         if wait is None and is_analyst_question(request):
-            wait = limiter.check("analyst", principal.key_id, settings.api_analyst_rate_limit_per_minute)
+            bucket = "analyst"
+            wait = limiter.check(bucket, principal.key_id, settings.api_analyst_rate_limit_per_minute)
         if wait is not None:
+            event("request_rate_limited", request_id=request.state.request_id, bucket=bucket,
+                  retry_after=math.ceil(wait))
             return _deny(request, 429, "RATE_LIMITED", "Too many requests for this API key; slow down.", wait)
         request.state.principal = principal
         return await call_next(request)

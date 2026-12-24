@@ -76,7 +76,19 @@ class AnalystQuestion(BaseModel):
     )
 
 
+class InvestigationSummary(BaseModel):
+    investigation_id: str
+    conversation_id: str
+    question: str
+    status: str
+    saved_at: float
+    expires_at: float
+    recover_until: float | None
+
+
 class AnalystAnswerResponse(BaseModel):
+    session_only: bool = Field(default=False, description="Available only until process exit or eviction.")
+    stored: bool = Field(default=False, description="Committed to the durable private journal.")
     response: AgentResponse = Field(
         description="The validated answer. Every evidence ID was retrieved by a tool in this or a verified "
         "earlier turn; unverifiable citations are listed in `removed_citations`."

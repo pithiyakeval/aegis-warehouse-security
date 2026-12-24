@@ -5,6 +5,7 @@ of importing infrastructure directly. Everything is constructed explicitly; the 
 shared object is the hosted Turso connection (``_SharedTurso``), which every store
 of a process uses and which closes when the last store using it is closed.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -26,6 +27,7 @@ from aegis.application.video import ImportReport, MissionIngestion
 from aegis.application.video_queries import MissionQueries
 from aegis.core.config import IN_MEMORY_DATABASE, Settings
 from aegis.core.exceptions import ConfigurationError, LLMUnavailableError
+from aegis.core.investigation_budget import Limits
 from aegis.domain.evidence import EvidenceKind
 from aegis.domain.incidents.correlation import IncidentManager
 from aegis.domain.incidents.review import AuditEvent, ReviewStatus
@@ -80,16 +82,21 @@ __all__ = [
 LATEST_SCHEMA_VERSION = LATEST_VERSION
 
 
-def build_observation_repository(settings: Settings | None = None,
-                                 database_path: str | None = None) -> ObservationRepository:
+def build_observation_repository(
+    settings: Settings | None = None, database_path: str | None = None
+) -> ObservationRepository:
     settings = settings or Settings()
-    return SQLiteObservationRepository(database_path or settings.database_path,
-                                       visit_gap_minutes=settings.visit_gap_minutes)
+    return SQLiteObservationRepository(
+        database_path or settings.database_path, visit_gap_minutes=settings.visit_gap_minutes
+    )
 
 
-def build_pipeline(settings: Settings | None = None, rule_config: RuleConfig = DEFAULT,
-                   database_path: str | None = None,
-                   reader: ObservationReader = read_observation) -> SecurityPipeline:
+def build_pipeline(
+    settings: Settings | None = None,
+    rule_config: RuleConfig = DEFAULT,
+    database_path: str | None = None,
+    reader: ObservationReader = read_observation,
+) -> SecurityPipeline:
     """A fully wired pipeline. `database_path` overrides the configured path."""
     settings = settings or Settings()
     return SecurityPipeline(
@@ -97,13 +104,15 @@ def build_pipeline(settings: Settings | None = None, rule_config: RuleConfig = D
         observations=build_observation_repository(settings, database_path),
         incidents=IncidentManager(
             close_after_minutes=settings.incident_close_after_minutes,
-            hazard_close_after_minutes=settings.hazard_close_after_minutes),
+            hazard_close_after_minutes=settings.hazard_close_after_minutes,
+        ),
         rule_config=rule_config,
     )
 
 
-def build_demo_pipeline(settings: Settings | None = None,
-                        rule_config: RuleConfig = DEFAULT) -> SecurityPipeline:
+def build_demo_pipeline(
+    settings: Settings | None = None, rule_config: RuleConfig = DEFAULT
+) -> SecurityPipeline:
     """An EMPTY in-memory pipeline for demo replays.
 
     Always in memory: replaying the scripted day into a configured database file
@@ -140,8 +149,9 @@ class VideoIntelligence:
     def load_scripted_mission(self) -> ImportReport:
         """Import the scripted day as an explicit SIMULATED mission (D5). Repeatable: a
         second load writes nothing new. The session replay in the dashboard is unchanged."""
-        return self.ingestion.import_recording(scripted_mission_recording(),
-                                               self.settings.telemetry_tolerance)
+        return self.ingestion.import_recording(
+            scripted_mission_recording(), self.settings.telemetry_tolerance
+        )
 
     def remove_demo_mission(self) -> bool:
         """Delete only the simulated demo mission (real missions are protected)."""
@@ -158,18 +168,39 @@ class VideoIntelligence:
             _release_database(self._database)
 
 
-def build_video_intelligence(settings: Settings | None = None,
-                             database_path: str | None = None) -> VideoIntelligence:
+def build_video_intelligence(
+    settings: Settings | None = None, database_path: str | None = None, *, worker: bool = False
+) -> VideoIntelligence:
     """Mission, frame and telemetry use cases over the configured database.
 
     Turso when both TURSO_* settings are present (shared, see ``_SharedTurso``), else SQLite at
     ``settings.database_path``. An explicit `database_path` always means SQLite at that path.
     """
     settings = settings or Settings()
-    path, db = _open_configured_database(settings, database_path)
-    repos = (SQLiteMissionRepository(db), SQLiteVideoFrameRepository(db),
-             SQLiteTelemetryRepository(db), SQLiteCorrelationRepository(db))
+    db: SQLiteDatabase
+    if worker:
+        if database_path is not None or not settings.is_persistent:
+            raise ConfigurationError("Workers require the configured persistent evidence store.")
+        if settings.uses_turso:
+            remote = TursoDatabase(settings.turso_database_url or "", settings.turso_auth_token or "",
+                                   provision=False)
+            path, db = remote.path, cast(SQLiteDatabase, remote)
+        else:
+            path = settings.database_path
+            db = SQLiteDatabase(path, read_only=True)
+            if db.scalar("PRAGMA user_version") != LATEST_VERSION:
+                db.close()
+                raise ConfigurationError("Worker requires the current evidence schema.")
+    else:
+        path, db = _open_configured_database(settings, database_path)
+    repos = (
+        SQLiteMissionRepository(db),
+        SQLiteVideoFrameRepository(db),
+        SQLiteTelemetryRepository(db),
+        SQLiteCorrelationRepository(db),
+    )
     return VideoIntelligence(MissionIngestion(*repos), MissionQueries(*repos), settings, path, db)
+
 
 class _SharedTurso:
     """One Turso adapter per database and token for the whole process, reference counted.
@@ -186,7 +217,7 @@ class _SharedTurso:
 
     @staticmethod
     def _key(url: str, token: str) -> str:
-        return hashlib.sha256(f"{url}\n{token}".encode()).hexdigest()   # the token is not kept as a key
+        return hashlib.sha256(f"{url}\n{token}".encode()).hexdigest()  # the token is not kept as a key
 
     def acquire(self, url: str, token: str) -> TursoDatabase:
         key = self._key(url, token)
@@ -216,8 +247,9 @@ class _SharedTurso:
 _SHARED_TURSO = _SharedTurso()
 
 
-def _open_configured_database(settings: Settings,
-                              database_path: str | None = None) -> tuple[str, SQLiteDatabase]:
+def _open_configured_database(
+    settings: Settings, database_path: str | None = None
+) -> tuple[str, SQLiteDatabase]:
     """An explicit path (tests, local overrides) is SQLite; otherwise the configured backend
     (``AEGIS_DATABASE_BACKEND``; unset: Turso when its credentials are present, else SQLite).
     A Turso failure is raised, never answered with SQLite: data must not go to the wrong store.
@@ -229,7 +261,7 @@ def _open_configured_database(settings: Settings,
     """
     if database_path is None and settings.uses_turso:
         url, token = settings.turso_database_url, settings.turso_auth_token
-        if not url or not token:                     # Settings validates this; never reached
+        if not url or not token:  # Settings validates this; never reached
             raise ConfigurationError("Turso storage needs TURSO_DATABASE_URL and TURSO_AUTH_TOKEN")
         turso = _SHARED_TURSO.acquire(url, token)
         return turso.path, cast(SQLiteDatabase, turso)
@@ -278,8 +310,9 @@ class IncidentReviews:
             _release_database(self._database)
 
 
-def build_incident_reviews(settings: Settings | None = None,
-                           database_path: str | None = None) -> IncidentReviews:
+def build_incident_reviews(
+    settings: Settings | None = None, database_path: str | None = None
+) -> IncidentReviews:
     """Review status, notes and audit trail in the configured database (as ``build_video_intelligence``).
 
     With Turso this is the SAME adapter the mission store uses. With ``:memory:`` the store
@@ -287,8 +320,11 @@ def build_incident_reviews(settings: Settings | None = None,
     """
     settings = settings or Settings()
     path, db = _open_configured_database(settings, database_path)
-    return IncidentReviews(IncidentReviewService(SQLiteIncidentReviewRepository(db),
-                                                 incident_exists=_stored_incident_check(db)), path, db)
+    return IncidentReviews(
+        IncidentReviewService(SQLiteIncidentReviewRepository(db), incident_exists=_stored_incident_check(db)),
+        path,
+        db,
+    )
 
 
 def _stored_incident_check(db: SQLiteDatabase) -> Callable[[str], bool]:
@@ -305,9 +341,14 @@ def build_evidence_service(video: VideoIntelligence) -> EvidenceService:
     (Phase 3) use the same service, so every reader sees the same evidence.
     """
     db = video._database
-    return EvidenceService(SQLiteMissionRepository(db), SQLiteVideoFrameRepository(db),
-                           SQLiteTelemetryRepository(db), SQLiteCorrelationRepository(db),
-                           SQLiteEvidenceRepository(db), SQLiteIncidentReviewRepository(db))
+    return EvidenceService(
+        SQLiteMissionRepository(db),
+        SQLiteVideoFrameRepository(db),
+        SQLiteTelemetryRepository(db),
+        SQLiteCorrelationRepository(db),
+        SQLiteEvidenceRepository(db),
+        SQLiteIncidentReviewRepository(db),
+    )
 
 
 class StoredReviewActivity:
@@ -344,13 +385,21 @@ def build_mission_analysis(video: VideoIntelligence, rule_config: RuleConfig = D
     s = video.settings
     db = video._database
     return MissionAnalysis(
-        SQLiteMissionRepository(db), SQLiteVideoFrameRepository(db), SQLiteTelemetryRepository(db),
+        SQLiteMissionRepository(db),
+        SQLiteVideoFrameRepository(db),
+        SQLiteTelemetryRepository(db),
         SQLiteCorrelationRepository(db),
-        SQLiteMissionAnalysisRepository(db), read_camera_text, _scratch_sighting_memory,
-        AnalysisSettings(rule_config=rule_config, reader="keyword",
-                         close_after_minutes=s.incident_close_after_minutes,
-                         hazard_close_after_minutes=s.hazard_close_after_minutes,
-                         visit_gap_minutes=s.visit_gap_minutes))
+        SQLiteMissionAnalysisRepository(db),
+        read_camera_text,
+        _scratch_sighting_memory,
+        AnalysisSettings(
+            rule_config=rule_config,
+            reader="keyword",
+            close_after_minutes=s.incident_close_after_minutes,
+            hazard_close_after_minutes=s.hazard_close_after_minutes,
+            visit_gap_minutes=s.visit_gap_minutes,
+        ),
+    )
 
 
 # ---------------------------------------------------------------- LLM security analyst
@@ -375,9 +424,15 @@ def build_chat_model(settings: Settings | None = None) -> ChatModel:
             return _cloud_provider(s, s.llm_provider, in_chain=False).model
         chain = [_cloud_provider(s, name, in_chain=True) for name in (s.llm_provider, fallback)]
         return FallbackChatModel(chain)
-    return OllamaChatModel(s.ollama_base_url, s.ollama_model, timeout_seconds=s.llm_timeout_seconds,
-                           max_tokens=s.llm_max_tokens, temperature=s.llm_temperature,
-                           context_tokens=s.llm_context_tokens, api_key=s.ollama_api_key)
+    return OllamaChatModel(
+        s.ollama_base_url,
+        s.ollama_model,
+        timeout_seconds=s.llm_timeout_seconds,
+        max_tokens=s.llm_max_tokens,
+        temperature=s.llm_temperature,
+        context_tokens=s.llm_context_tokens,
+        api_key=s.ollama_api_key,
+    )
 
 
 CLOUD_PROVIDERS = ("groq", "gemini")
@@ -387,12 +442,25 @@ def _cloud_provider(s: Settings, name: str, *, in_chain: bool) -> Provider:
     if name == "groq":
         # In a chain with a usable fallback, a rate limit switches provider at once instead of waiting.
         wait = 0.0 if in_chain and s.gemini_api_key else MAX_RATE_LIMIT_WAIT_SECONDS
-        groq = GroqChatModel(s.groq_api_key, s.groq_model, base_url=s.groq_base_url,
-                             timeout_seconds=s.llm_timeout_seconds, max_tokens=s.llm_max_tokens,
-                             temperature=s.llm_temperature, rate_limit_wait_seconds=wait)
+        if s.analyst_profile == "compact-v1":
+            wait = -1.0  # each retry must obtain a new shared reservation
+        groq = GroqChatModel(
+            s.groq_api_key,
+            s.groq_model,
+            base_url=s.groq_base_url,
+            timeout_seconds=s.llm_timeout_seconds,
+            max_tokens=s.llm_max_tokens,
+            temperature=s.llm_temperature,
+            rate_limit_wait_seconds=wait,
+        )
         return Provider("groq", "Groq", groq, groq.configured, "GROQ_API_KEY")
-    gemini = GeminiChatModel(s.gemini_api_key, s.gemini_model, timeout_seconds=s.llm_timeout_seconds,
-                             max_tokens=s.llm_max_tokens, temperature=s.llm_temperature)
+    gemini = GeminiChatModel(
+        s.gemini_api_key,
+        s.gemini_model,
+        timeout_seconds=s.llm_timeout_seconds,
+        max_tokens=s.llm_max_tokens,
+        temperature=s.llm_temperature,
+    )
     return Provider("gemini", "Gemini", gemini, gemini.configured, "GEMINI_API_KEY")
 
 
@@ -413,5 +481,29 @@ def build_analyst(
     investigation no model could finish can be resumed without re-running its tools.
     """
     chat = model or build_chat_model(video.settings)
+    if video.settings.analyst_profile == "compact-v1" and video.settings.llm_provider in CLOUD_PROVIDERS:
+        from aegis.bootstrap.history import Journal
+        from aegis.bootstrap.inference_quota import SharedAdmission
+
+        if video.settings.llm_provider != "groq" or video.settings.groq_model != "openai/gpt-oss-120b":
+            raise ConfigurationError("Compact cloud gate requires Groq GPT-OSS 120B.")
+        if video.settings.groq_base_url != "https://api.groq.com/openai/v1":
+            raise ConfigurationError("Compact cloud gate requires the official Groq endpoint.")
+        chat = SharedAdmission(Journal.configured(video.settings), chat)
     finalizer = chat.fallback_model if isinstance(chat, FallbackChatModel) else None
-    return InvestigationAgent(chat, build_analyst_tools(video), finalizer=finalizer, pending=pending)
+    settings = video.settings
+    limits = Limits(
+        timeout=settings.llm_timeout_seconds,
+        final_output=settings.llm_max_tokens,
+        output_tokens=4 * (256 + 512) + 4 * (settings.llm_max_tokens + 512),
+        final_input=settings.llm_context_tokens,
+        input_tokens=8 * settings.llm_context_tokens,
+    )
+    agent_type = InvestigationAgent
+    if settings.analyst_profile == "compact-v1":
+        from aegis.application.analyst.compact import CompactAgent
+
+        agent_type = CompactAgent
+    return agent_type(
+        chat, build_analyst_tools(video), finalizer=finalizer, pending=pending, limits=limits
+    )

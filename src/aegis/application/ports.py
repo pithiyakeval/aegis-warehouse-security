@@ -11,7 +11,14 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from aegis.core.pagination import DEFAULT_PAGE_SIZE, Page
-from aegis.domain.evidence import AuditEntry, EventQuery, EvidenceEvent, EvidenceKind
+from aegis.domain.evidence import (
+    AuditEntry,
+    EventQuery,
+    EvidenceEntry,
+    EvidenceEvent,
+    EvidenceKind,
+    EvidenceQuery,
+)
 from aegis.domain.incidents.records import (
     AnalysedFrame,
     AnalysisHeader,
@@ -98,7 +105,8 @@ class MissionRepository(Protocol):
         """
         ...
 
-    def list_page(self, limit: int, offset: int) -> Page[VideoMission]:
+    def list_page(self, limit: int, offset: int, *,
+                  allowed: frozenset[str] | None = None) -> Page[VideoMission]:
         """Missions, most recently started first."""
         ...
 
@@ -287,4 +295,10 @@ class EvidenceRepository(Protocol):
     def events(self, mission_id: str, query: EventQuery, limit: int = DEFAULT_PAGE_SIZE,
                offset: int = 0) -> Page[EvidenceEvent]:
         """The derived mission timeline in `event_sort_key` order (computed, never stored)."""
+        ...
+
+    def entries(self, query: EvidenceQuery, limit: int = DEFAULT_PAGE_SIZE,
+                offset: int = 0) -> Page[EvidenceEntry]:
+        """The evidence registry: stored records of every persisted kind matching `query`, most
+        recent site-local time first (records without one last), ties cause before effect."""
         ...

@@ -13,6 +13,7 @@ from fastapi import Depends, Request
 
 from aegis.application.analyst import InvestigationAgent
 from aegis.application.analyst.llm import ChatModel
+from aegis.application.analyst.recovery import PendingInvestigations
 from aegis.application.evidence import EvidenceService
 from aegis.application.mission_analysis import MissionAnalysis
 from aegis.application.video import MissionIngestion
@@ -73,8 +74,13 @@ def get_chat_model(request: Request) -> ChatModel:
 
 def get_analyst(request: Request, store: Annotated[VideoIntelligence, Depends(get_store)],
                 model: Annotated[ChatModel, Depends(get_chat_model)]) -> InvestigationAgent:
-    """The agent, with the process's store of interrupted investigations (for resumption)."""
-    return build_analyst(store, model, pending=getattr(request.app.state, "pending_investigations", None))
+    """Use a request-local handoff to the journal for authenticated investigations."""
+    user = request.state.user
+    pending = request.app.state.pending_investigations
+    if user is not None:
+        pending = PendingInvestigations()
+        request.state.pending = pending
+    return build_analyst(store, model, pending=pending)
 
 
 def is_loopback(host: str | None) -> bool:

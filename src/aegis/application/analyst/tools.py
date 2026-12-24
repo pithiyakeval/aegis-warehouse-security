@@ -28,6 +28,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from aegis.application.evidence import EvidenceService, FrameRecord
 from aegis.application.video_queries import FrameView, MissionQueries
+from aegis.core.analyst_diagnostics import event, operation
+from aegis.core.analyst_prompts.v1 import FIELD_HINT, PROMPT_DESCRIPTION
 from aegis.core.exceptions import (
     AegisError,
     AmbiguousEvidenceIdError,
@@ -409,12 +411,20 @@ def _hit_snippet(h: dict[str, Any]) -> EvidenceSnippet:
 
 
 def _incident_snippet(
-    incident_id: str, level: Any, location: Any, title: Any, opened_at: str | None, status: Any
+    incident_id: str,
+    level: Any,
+    location: Any,
+    title: Any,
+    opened_at: str | None,
+    status: Any,
+    reason: str | None = None,
 ) -> EvidenceSnippet:
     name = _level_name(level)
     text = f"{name} incident at {location}: {title} (automatic status {status}). Level set by AEGIS's rules."
     details = {
         "level": name,
+        "title": title,
+        "reason": reason,
         "location": location,
         "auto_status": status,
         "source": "automated incident correlation",
@@ -521,6 +531,7 @@ def _describe_item(
             record.get("title"),
             record.get("opened_at"),
             record.get("auto_status"),
+            record.get("reason"),
         )
     if kind == "FRAME":
         raw_frame = record.get("frame")
@@ -531,7 +542,13 @@ def _describe_item(
             text += f" Telemetry: {_relation(link)}" + (
                 f" ({link['telemetry_id']})." if link.get("telemetry_id") else "."
             )
-        return EvidenceSnippet(evidence_id, "FRAME", frame.get("timestamp"), text)
+        return EvidenceSnippet(
+            evidence_id,
+            "FRAME",
+            frame.get("timestamp"),
+            text,
+            {"location": frame.get("location_id"), "description": frame.get("description")},
+        )
     if kind == "DETECTION":
         d = record.get("detection") or {}
         what = " ".join(str(x) for x in (d.get("colour"), d.get("label")) if x)
@@ -600,41 +617,6 @@ def _collect(value: Any, ids: list[str], times: list[str], key: str | None = Non
             times.append(value)
 
 
-# Short texts for the model prompt (every prompt token costs time on a CPU-only machine).
-SCOPE_NOTE = " Scoped to the mission under investigation (no mission_id argument)."
-PROMPT_DESCRIPTION = {
-    "search_frames": "Find frames by words in their text descriptions, location and/or time window."
-    + SCOPE_NOTE,
-    "get_frame_details": "One frame by frame_id: description, detections, matched telemetry, rule hits, "
-    "incidents.",
-    "get_mission_details": "Mission metadata, counts and analysis status. Takes no arguments.",
-    "search_telemetry": "Drone telemetry (position, altitude, battery, speed) around one time OR in a "
-    "start/end window." + SCOPE_NOTE,
-    "get_mission_timeline": "Mission events in order, optionally filtered by kind and time." + SCOPE_NOTE,
-    "get_correlated_evidence": "Resolve any evidence ID from an earlier result to its stored record and "
-    "linked IDs.",
-    "search_incidents": "Stored incidents, most severe first; optional filters min_level, status, location."
-    + SCOPE_NOTE,
-    "get_incident_details": "One incident by incident_id: rule hits, rule facts, frames, telemetry, "
-    "notifications.",
-    "get_mission_summary": "Mission overview with incidents by severity. Takes no arguments.",
-}
-FIELD_HINT = {
-    "query": "keywords, e.g. 'van' or 'person'",
-    "location": "e.g. 'Gate A'",
-    "start_time": "site-local time, e.g. 2026-12-08T00:37:00",
-    "end_time": "site-local time",
-    "around_time": "site-local time; not together with start_time/end_time",
-    "window_seconds": "seconds either side of around_time",
-    "frame_id": "e.g. AEGIS-DEMO-001-F012811",
-    "incident_id": "e.g. AEGIS-DEMO-001-I002",
-    "evidence_id": "an ID from a tool result",
-    "min_level": "lowest level to include",
-    "status": "automatic incident status",
-    "kinds": "event kinds to include",
-    "limit": "maximum results",
-    "offset": "results to skip",
-}
 # Constraint keywords copied from the full schema: only ones in the JSON-schema subset Gemini
 # documents for function parameters (Groq and Ollama accept standard JSON schema). Text length
 # limits are stated in the description instead.
@@ -757,6 +739,12 @@ class AnalystTools:
         ]
 
     def execute(self, name: str, arguments: dict[str, Any], *, mission_id: str) -> ToolResult:
+        with operation("tool", tool=name if name in TOOLS else "unknown") as outcome:
+            result = self._execute(name, arguments, mission_id=mission_id)
+            outcome["failed"] = not result.ok
+            return result
+
+    def _execute(self, name: str, arguments: dict[str, Any], *, mission_id: str) -> ToolResult:
         started = time.perf_counter()
         tool = TOOLS.get(name)
         if tool is None:
@@ -790,6 +778,9 @@ class AnalystTools:
             return self._failed(name, arguments, f"{exc} Candidates: {list(exc.candidates)}", started)
         except (EvidenceNotFoundError, SessionScopedEvidenceError, MissionNotFoundError) as exc:
             return self._failed(name, arguments, f"Not found: {exc}", started)
+        except TimeoutError:
+            event("timeout", source="tool", phase="tool")
+            return self._failed(name, arguments, "Evidence tool timed out.", started)
         except DatabaseUnavailableError:
             log.warning("analyst tool could not reach the database", extra={"tool": name})
             return self._failed(
@@ -902,7 +893,11 @@ class AnalystTools:
             views = {v.frame.frame_id: v for v in page.items}
         snippets = {
             r["frame_id"]: EvidenceSnippet(
-                r["frame_id"], "FRAME", r["timestamp"], f"{r['location']}: {r['description']}"
+                r["frame_id"],
+                "FRAME",
+                r["timestamp"],
+                f"{r['location']}: {r['description']}",
+                {"location": r["location"], "description": r["description"]},
             )
             for r in rows
         }
@@ -956,7 +951,11 @@ class AnalystTools:
         ]
         snippets = {
             frame["frame_id"]: EvidenceSnippet(
-                frame["frame_id"], "FRAME", frame["timestamp"], f"{frame['location']}: {frame['description']}"
+                frame["frame_id"],
+                "FRAME",
+                frame["timestamp"],
+                f"{frame['location']}: {frame['description']}",
+                {"location": frame["location"], "description": frame["description"]},
             )
         }
         for h in hits:
@@ -1175,7 +1174,13 @@ class AnalystTools:
         ]
         snippets = {
             r["incident_id"]: _incident_snippet(
-                r["incident_id"], r["level"], r["location"], r["title"], r["opened_at"], r["auto_status"]
+                r["incident_id"],
+                r["level"],
+                r["location"],
+                r["title"],
+                r["opened_at"],
+                r["auto_status"],
+                r["reason"],
             )
             for r in rows
         }
@@ -1209,14 +1214,24 @@ class AnalystTools:
         ]
         snippets = {
             i.incident_id: _incident_snippet(
-                i.incident_id, i.level.name, i.location, i.title, _iso(i.opened_at), i.auto_status.value
+                i.incident_id,
+                i.level.name,
+                i.location,
+                i.title,
+                _iso(i.opened_at),
+                i.auto_status.value,
+                i.reason,
             )
         }
         for h in hits:
             snippets[h["hit_id"]] = _hit_snippet({**h, "incident_id": i.incident_id})
         for f, record in zip(frames, d.frames, strict=True):
             snippets[f["frame_id"]] = EvidenceSnippet(
-                f["frame_id"], "FRAME", f["timestamp"], f"{f['location']}: {f['description']}"
+                f["frame_id"],
+                "FRAME",
+                f["timestamp"],
+                f"{f['location']}: {f['description']}",
+                {"location": f["location"], "description": f["description"], "incident_id": i.incident_id},
             )
             snippets.update(_frame_telemetry_snippets(record))
         return {

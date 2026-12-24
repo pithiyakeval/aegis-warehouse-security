@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 
 import aegis
 from aegis.bootstrap.container import VideoIntelligence
+from aegis.bootstrap.history import Jobs, Journal
+from aegis.core.exceptions import DatabaseUnavailableError
 
 API_VERSION = "1.0.0"
 
@@ -28,6 +30,8 @@ class HealthResponse(BaseModel):
     app_version: str = aegis.__version__
     status: Literal["ok", "unavailable"]
     database: DatabaseHealth
+    worker: str | None = None
+    journal: Literal["durable", "session_only", "unavailable"] | None = None
 
 
 class LivenessResponse(BaseModel):
@@ -37,14 +41,26 @@ class LivenessResponse(BaseModel):
 @router.get("/health", response_model=HealthResponse, summary="Readiness: API and database",
             responses={503: {"model": HealthResponse, "description": "The database is unavailable"}})
 def health(request: Request) -> JSONResponse:
-    """Returns 200 only if the mission database answers a query; otherwise 503.
+    """Check the mission database and the authenticated journal when enabled.
     No paths, settings or secrets are included."""
     store: VideoIntelligence | None = getattr(request.app.state, "store", None)
     available = store is not None and store.check_database()
     body = HealthResponse(status="ok" if available else "unavailable", database=DatabaseHealth(
         status="available" if available else "unavailable",
         persistent=store.is_persistent if store is not None and available else None))
-    return JSONResponse(body.model_dump(), status_code=200 if available else 503)
+    if request.app.state.directory:
+        journal: Journal = request.app.state.journal
+        body.journal = journal.readiness()
+        body.worker = "unavailable"
+        if body.journal == "durable":
+            try:
+                body.worker = str(Jobs(journal).metrics()["worker"])
+            except DatabaseUnavailableError:
+                body.journal = "unavailable"
+        if body.journal == "unavailable":
+            body.status = "unavailable"
+    return JSONResponse(body.model_dump(exclude=set() if body.journal else {"journal", "worker"}),
+                        status_code=200 if body.status == "ok" else 503)
 
 
 @router.get("/health/live", response_model=LivenessResponse, summary="Liveness: the process is running")

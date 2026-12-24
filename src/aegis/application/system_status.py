@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
+from aegis.core.config import Settings
 from aegis.core.exceptions import AegisError
 from aegis.domain.video import MissionStatus, VideoMission
 
@@ -66,3 +67,74 @@ def mission_state(mission: VideoMission) -> ComponentState:
         MissionStatus.COMPLETED: ComponentState.COMPLETED,
         MissionStatus.FAILED: ComponentState.FAILED,
     }[mission.status]
+
+
+# ---------------------------------------------------------------- declared facts of this build
+DRONE_LINK = declared("Drone link", ComponentState.OFFLINE,
+                      "No drone telemetry or control connection exists in this build.")
+VISION = declared("Video / computer vision", ComponentState.OFFLINE,
+                  "Frames are stored text descriptions. No video decoder or vision model is connected.")
+ALERT_DELIVERY = declared("External alert delivery", ComponentState.OFFLINE,
+                          "Notifications are recorded only; no SMS, e-mail or pager is sent.")
+DECLARED_INTEGRATIONS = (DRONE_LINK, VISION, ALERT_DELIVERY)
+
+
+# ---------------------------------------------------------------- language-model configuration
+class CredentialState(StrEnum):
+    """Whether a provider's credential is set. Never the credential itself."""
+
+    SET = "set"
+    NOT_SET = "not_set"
+    OPTIONAL = "optional"              # Ollama: a key is accepted but not required
+
+
+@dataclass(frozen=True)
+class ProviderConfiguration:
+    provider: str
+    model: str
+    credential: CredentialState
+
+
+@dataclass(frozen=True)
+class AnalystConfiguration:
+    """The analyst's configured provider chain, read from settings. Configured is not reachable:
+    nothing here calls a provider (``/analyst/status`` probes, operator only)."""
+
+    provider: str                      # ollama | groq | gemini | none
+    model: str
+    enabled: bool
+    credential: CredentialState
+    fallback: ProviderConfiguration | None
+    timeout_seconds: int
+
+
+_CLOUD_PROVIDERS = ("groq", "gemini")
+
+
+def _credential(settings: Settings, provider: str) -> CredentialState:
+    if provider == "groq":
+        return CredentialState.SET if settings.groq_api_key else CredentialState.NOT_SET
+    if provider == "gemini":
+        return CredentialState.SET if settings.gemini_api_key else CredentialState.NOT_SET
+    if provider == "ollama":
+        return CredentialState.SET if settings.ollama_api_key else CredentialState.OPTIONAL
+    return CredentialState.NOT_SET
+
+
+def _model_of(settings: Settings, provider: str) -> str:
+    return {"groq": settings.groq_model, "gemini": settings.gemini_model}.get(provider, settings.ollama_model)
+
+
+def analyst_configuration(settings: Settings) -> AnalystConfiguration:
+    """The provider chain ``build_chat_model`` would build, described without building it."""
+    provider = settings.llm_provider
+    if provider == "none":
+        return AnalystConfiguration("none", "", enabled=False, credential=CredentialState.NOT_SET,
+                                    fallback=None, timeout_seconds=settings.llm_timeout_seconds)
+    fallback = None
+    if provider in _CLOUD_PROVIDERS and settings.llm_fallback not in ("none", provider):
+        name = settings.llm_fallback
+        fallback = ProviderConfiguration(name, _model_of(settings, name), _credential(settings, name))
+    return AnalystConfiguration(provider, _model_of(settings, provider), enabled=True,
+                                credential=_credential(settings, provider), fallback=fallback,
+                                timeout_seconds=settings.llm_timeout_seconds)
